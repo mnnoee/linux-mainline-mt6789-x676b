@@ -168,6 +168,7 @@
 enum mtk_iommu_plat {
 	M4U_MT2712,
 	M4U_MT6779,
+	M4U_MT6789,
 	M4U_MT6795,
 	M4U_MT8167,
 	M4U_MT8173,
@@ -350,10 +351,21 @@ static const struct mtk_iommu_iova_region single_domain[] = {
 	{.iova_base = 0,		.size = MTK_IOMMU_IOVA_SZ_4G},
 };
 
+#define MT6789_MULTI_REGION_NR_MAX	3
 #define MT8192_MULTI_REGION_NR_MAX	6
 
+#define MT6789_MULTI_REGION_NR	(IS_ENABLED(CONFIG_ARCH_DMA_ADDR_T_64BIT) ? \
+				 MT6789_MULTI_REGION_NR_MAX : 1)
 #define MT8192_MULTI_REGION_NR	(IS_ENABLED(CONFIG_ARCH_DMA_ADDR_T_64BIT) ? \
 				 MT8192_MULTI_REGION_NR_MAX : 1)
+
+static const struct mtk_iommu_iova_region mt6789_multi_dom[MT6789_MULTI_REGION_NR] = {
+	{ .iova_base = 0x0, .size = SZ_4G},	      /* 0 ~ 4G */
+#if IS_ENABLED(CONFIG_ARCH_DMA_ADDR_T_64BIT)
+	{ .iova_base = SZ_4G, .size = SZ_4G},     /* 4G ~ 8G */
+	{ .iova_base = SZ_4G * 2, .size = SZ_4G}, /* 8G ~ 12G */
+#endif
+};
 
 static const struct mtk_iommu_iova_region mt8189_multi_dom_apu[] = {
 	{ .iova_base = 0x200000ULL,	.size = SZ_512M},	/* APU SECURE */
@@ -1810,6 +1822,46 @@ static const struct mtk_iommu_plat_data mt8189_data_mm = {
 			   {13, 17}, {14, 16}},
 };
 
+/*
+ * MT6789 media LARBs: map all attached LARBs into the 0..4G IOVA region
+ * (bank 0).  Only bank 0 is initialized by this driver; the vendor separate
+ * bank2 CAM/MDP domain is not brought up here, so CAM uses bank 0 too.
+ *   larb0: DISP OVL0 (POSTMASK0, OVL_RDMA0_HDR, OVL_RDMA0, FAKE0)
+ *   larb1: DISP RDMA0 (OVL_2L_RDMA0_HDR, OVL_2L_RDMA0, DISP_RDMA0,
+ *                      DISP_WDMA0, FAKE1)
+ *   larb4: VDEC (12 VDEC + 2 VDEC_FMT)
+ *   larb7: VENC (13 ports)
+ *   larb13: CAM CAMSV/MRAW (CAMSV2 = port 6)
+ *   larb2: MDP (no active MT6789 MDP driver yet; mask reserved for it)
+ */
+static const u32 mt6789_larb_region_msk[MT6789_MULTI_REGION_NR][MTK_LARB_NR_MAX] = {
+	[0] = {
+		[0] = GENMASK(3, 0),
+		[1] = GENMASK(4, 0),
+		[2] = GENMASK(4, 0),
+		[4] = GENMASK(13, 0),
+		[7] = GENMASK(12, 0),
+		[13] = GENMASK(11, 0),
+	},
+};
+
+static const struct mtk_iommu_plat_data mt6789_data = {
+	.m4u_plat       = M4U_MT6789,
+	.flags          = HAS_SUB_COMM_2BITS | OUT_ORDER_WR_EN |
+			  IOVA_34_EN | SHARE_PGTABLE |
+			  WR_THROT_EN | HAS_BCLK,
+	.inv_sel_reg    = REG_MMU_INV_SEL_GEN2,
+	.hw_list        = &m4ulist,
+	.banks_num      = 5,
+	.banks_enable   = {true, true, true, true, true},
+	.iova_region    = mt6789_multi_dom,
+	.iova_region_nr = ARRAY_SIZE(mt6789_multi_dom),
+	.iova_region_larb_msk = mt6789_larb_region_msk,
+	/* Provisional linear mapping: SMI-COM topology of MT6789 has not
+	 * been reversed yet; this only affects fault reporting. */
+	.larbid_remap   = {{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}},
+};
+
 static const struct mtk_iommu_plat_data mt8192_data = {
 	.m4u_plat       = M4U_MT8192,
 	.flags          = HAS_BCLK | HAS_SUB_COMM_2BITS | OUT_ORDER_WR_EN |
@@ -1914,6 +1966,7 @@ static const struct of_device_id mtk_iommu_of_ids[] = {
 	{ .compatible = "mediatek,mt8189-iommu-apu",   .data = &mt8189_data_apu},
 	{ .compatible = "mediatek,mt8189-iommu-infra", .data = &mt8189_data_infra},
 	{ .compatible = "mediatek,mt8189-iommu-mm",    .data = &mt8189_data_mm},
+	{ .compatible = "mediatek,mt6789-m4u", .data = &mt6789_data},
 	{ .compatible = "mediatek,mt8192-m4u", .data = &mt8192_data},
 	{ .compatible = "mediatek,mt8195-iommu-infra", .data = &mt8195_data_infra},
 	{ .compatible = "mediatek,mt8195-iommu-vdo",   .data = &mt8195_data_vdo},

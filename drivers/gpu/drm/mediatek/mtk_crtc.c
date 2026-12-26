@@ -4,7 +4,12 @@
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/machine.h>
+#include <linux/interrupt.h>
+#include <linux/kernel.h>
 #include <linux/mailbox_controller.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
@@ -13,11 +18,20 @@
 #include <linux/soc/mediatek/mtk-mutex.h>
 
 #include <asm/barrier.h>
+#include <asm/fpsimd.h>
+#include <asm/neon.h>
+#include <asm/simd.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_format_helper.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_modes.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_gem_dma_helper.h>
+#include <linux/iosys-map.h>
 #include <drm/drm_vblank.h>
 
 #include "mtk_crtc.h"
@@ -71,6 +85,49 @@ struct mtk_crtc {
 	bool				config_updating;
 	/* lock for config_updating to cmd buffer */
 	spinlock_t			config_lock;
+
+	/* command-mode panels need a frame trigger + fake vblank */
+	struct delayed_work		cmd_mode_work;
+	dma_addr_t			cmd_fb_addr;
+	unsigned int			cmd_fb_pitch;
+	void				*cmd_conv_buf[2];
+	dma_addr_t			cmd_conv_dma[2];
+	unsigned int			cmd_conv_idx;
+	bool				cmd_armed;
+	dma_addr_t			cmd_pending_addr;
+	unsigned int			cmd_pending_pitch;
+	uint32_t			cmd_pending_fmt;
+	dma_addr_t			cmd_prog_addr;
+	unsigned int			cmd_prog_pitch;
+	uint32_t			cmd_prog_fmt;
+	struct drm_framebuffer		*cmd_arm_fb;
+	u64				cmd_last_te;
+	struct drm_framebuffer		*cmd_fb_cur;
+	dma_addr_t			cmd_fb_cur_addr;
+	spinlock_t			cmd_fb_lock;
+	struct gpio_desc		*te_gpio;
+	int				te_irq;
+	struct device			*te_dev;
+	bool				te_mode;
+	u64				te_count;
+	u64				te_seen;
+	u64				work_count;
+	u64				trig_count;
+	u64				w_busy;
+	u64				w_nofb;
+	u64				w_upd;
+	u64				w_maxms;
+	u64				w_sum_ms;
+	u64				w_sync_ms;
+	u64				w_cfg_ms;
+	u64				w_tail_ms;
+	ktime_t				te_ts;
+	u64				lat_n;
+	u64				lat_sum_us;
+	u64				lat_max_us;
+	u64				wlat_max_us;
+	u64				isr_trig;
+	struct drm_pending_vblank_event	*inflight_event;
 
 	struct mtk_ddp_comp		*ddp_comp[];
 };
@@ -127,11 +184,711 @@ static void mtk_drm_finish_page_flip(struct mtk_crtc *mtk_crtc)
 	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
 }
 
+static bool cmd_tick = true;
+static bool cmd_ddp_irq = false;
+static bool cmd_memory_mode;
+module_param(cmd_memory_mode, bool, 0644);
+MODULE_PARM_DESC(cmd_memory_mode, "Legacy RDMA memory mode (software RGB888 conversion); default is direct-link OVL0->RDMA0->DSI0");
+static bool te_pacing = true;
+module_param(te_pacing, bool, 0644);
+MODULE_PARM_DESC(te_pacing, "Pace command-mode frames with the panel TE pin instead of a timer");
+static unsigned int cmd_period_ms;
+module_param(cmd_period_ms, uint, 0644);
+MODULE_PARM_DESC(cmd_period_ms, "Command-mode frame period in ms (0 = follow the mode refresh rate)");
+module_param(cmd_ddp_irq, bool, 0644);
+MODULE_PARM_DESC(cmd_ddp_irq, "Apply pending CRTC config from the command-mode tick");
+module_param(cmd_tick, bool, 0644);
+MODULE_PARM_DESC(cmd_tick, "Command-mode frame trigger tick (disable for single-shot bring-up tests)");
+
+static bool cmd_sync_enable;
+module_param(cmd_sync_enable, bool, 0644);
+MODULE_PARM_DESC(cmd_sync_enable, "Enable dma_sync on the command-mode framebuffer (the fbdev buffer is write-combined, so it is off by default)");
+
+static bool cmd_fast_trigger = true;
+module_param(cmd_fast_trigger, bool, 0644);
+MODULE_PARM_DESC(cmd_fast_trigger, "Trigger the DSI at the TE edge and prepare the next frame while it is busy");
+
+static bool cmd_isr_trigger;
+module_param(cmd_isr_trigger, bool, 0644);
+MODULE_PARM_DESC(cmd_isr_trigger, "In RDMA memory mode, start the frame from the TE ISR when the RDMA already holds the armed buffer");
+
+/*
+ * Deferred page-flip completion for the ISR trigger path: the event is
+ * signalled only after the frame it belongs to has been clocked out, so a
+ * single-buffered compositor (Weston's shadow framebuffer) cannot overwrite
+ * the buffer mid-scanout.
+ */
+static void mtk_crtc_complete_inflight_event(struct mtk_crtc *mtk_crtc)
+{
+	struct drm_pending_vblank_event *event = mtk_crtc->inflight_event;
+	unsigned long flags;
+
+	if (!event)
+		return;
+	mtk_crtc->inflight_event = NULL;
+	spin_lock_irqsave(&mtk_crtc->base.dev->event_lock, flags);
+	drm_crtc_send_vblank_event(&mtk_crtc->base, event);
+	drm_crtc_vblank_put(&mtk_crtc->base);
+	spin_unlock_irqrestore(&mtk_crtc->base.dev->event_lock, flags);
+}
+
+static void mtk_crtc_capture_event(struct mtk_crtc *mtk_crtc)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mtk_crtc->base.dev->event_lock, flags);
+	mtk_crtc->inflight_event = mtk_crtc->event;
+	mtk_crtc->event = NULL;
+	spin_unlock_irqrestore(&mtk_crtc->base.dev->event_lock, flags);
+}
+
+static void mtk_crtc_ddp_irq(void *data);
+
+/*
+ * MT6789 command mode: DSI always sends 24bpp, while the DRM fbcon buffer
+ * is XRGB8888 (32bpp). Convert the scanout buffer to packed RGB888 for the
+ * RDMA memory-mode path.
+ */
+/*
+ * NEON version of the XRGB8888 -> packed RGB888 conversion. The scalar
+ * and DRM-helper loops are byte oriented and cost most of a CPU core at
+ * 30 fps; ld4/st3 move 16 pixels per iteration.
+ */
+static void mtk_crtc_cmd_mode_convert_neon(u8 *dst, const u8 *src,
+					   unsigned int width,
+					   unsigned int height,
+					   unsigned int src_pitch)
+{
+	struct user_fpsimd_state fpsimd_state;
+	unsigned int x, y;
+
+	/*
+	 * The workqueue is preemptible, so the FP/SIMD state must be backed
+	 * by a caller-provided buffer: with NULL the kernel would save the
+	 * state to a NULL pointer when this task is preempted.
+	 */
+	kernel_neon_begin(&fpsimd_state);
+	for (y = 0; y < height; y++) {
+		const u8 *s = src + (size_t)y * src_pitch;
+		u8 *d = dst + (size_t)y * width * 3;
+
+		for (x = 0; x + 16 <= width; x += 16) {
+			asm volatile(
+				"ld4 {v0.16b, v1.16b, v2.16b, v3.16b}, [%0], #64\n"
+				"st3 {v0.16b, v1.16b, v2.16b}, [%1], #48\n"
+				: "+r"(s), "+r"(d)
+				:
+				: "v0", "v1", "v2", "v3", "memory");
+		}
+		for (; x < width; x++) {
+			d[0] = s[0];
+			d[1] = s[1];
+			d[2] = s[2];
+			s += 4;
+			d += 3;
+		}
+	}
+	kernel_neon_end(&fpsimd_state);
+}
+
+static void mtk_crtc_cmd_mode_convert(struct mtk_crtc *mtk_crtc,
+				      struct drm_framebuffer *fb, void *dst_buf)
+{
+	struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, 0);
+	const u8 *src;
+
+	if (!dst_buf || !obj || !obj->vaddr)
+		return;
+
+	src = (const u8 *)obj->vaddr + fb->offsets[0];
+
+	if (may_use_simd()) {
+		mtk_crtc_cmd_mode_convert_neon(dst_buf, src,
+					       fb->width, fb->height,
+					       fb->pitches[0]);
+		return;
+	}
+
+	{
+		struct drm_format_conv_state fmtcnv_state =
+			DRM_FORMAT_CONV_STATE_INIT;
+		struct iosys_map dst, srcmap;
+		unsigned int dst_pitch[1];
+		struct drm_rect clip;
+
+		clip.x1 = 0;
+		clip.y1 = 0;
+		clip.x2 = fb->width;
+		clip.y2 = fb->height;
+		dst_pitch[0] = fb->width * 3;
+
+		iosys_map_set_vaddr(&srcmap, (void *)src);
+		iosys_map_set_vaddr(&dst, dst_buf);
+
+		drm_fb_xrgb8888_to_rgb888(&dst, dst_pitch, &srcmap, fb, &clip,
+					  &fmtcnv_state);
+		drm_format_conv_state_release(&fmtcnv_state);
+	}
+}
+
+/*
+ * The command-mode tick runs outside any atomic commit, so it must not
+ * dereference plane->state directly: fbcon commits replace the state and
+ * free the old one concurrently.  Take a snapshot while the modeset locks
+ * are held (atomic_begin) and keep a reference to the framebuffer for as
+ * long as it is used.
+ */
+static void
+mtk_crtc_cmd_cache_fb(struct mtk_crtc *mtk_crtc)
+{
+	struct drm_plane *plane = &mtk_crtc->planes[0];
+	struct drm_framebuffer *fb = NULL, *old;
+	dma_addr_t addr = 0;
+	unsigned long flags;
+
+	if (plane->state && plane->state->fb) {
+		fb = plane->state->fb;
+		addr = drm_fb_dma_get_gem_addr(fb, plane->state, 0);
+		drm_framebuffer_get(fb);
+	}
+
+	spin_lock_irqsave(&mtk_crtc->cmd_fb_lock, flags);
+	old = mtk_crtc->cmd_fb_cur;
+	mtk_crtc->cmd_fb_cur = fb;
+	mtk_crtc->cmd_fb_cur_addr = addr;
+	spin_unlock_irqrestore(&mtk_crtc->cmd_fb_lock, flags);
+
+	if (old)
+		drm_framebuffer_put(old);
+}
+
+static struct drm_framebuffer *
+mtk_crtc_cmd_peek_fb(struct mtk_crtc *mtk_crtc, dma_addr_t *addr)
+{
+	struct drm_framebuffer *fb;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mtk_crtc->cmd_fb_lock, flags);
+	fb = mtk_crtc->cmd_fb_cur;
+	if (fb)
+		drm_framebuffer_get(fb);
+	*addr = mtk_crtc->cmd_fb_cur_addr;
+	spin_unlock_irqrestore(&mtk_crtc->cmd_fb_lock, flags);
+
+	return fb;
+}
+
+static void mtk_crtc_lat_record(struct mtk_crtc *mtk_crtc)
+{
+	u64 us = ktime_us_delta(ktime_get(), mtk_crtc->te_ts);
+
+	mtk_crtc->lat_n++;
+	mtk_crtc->lat_sum_us += us;
+	if (us > mtk_crtc->lat_max_us)
+		mtk_crtc->lat_max_us = us;
+}
+
+static u64 mtk_crtc_lat_avg(struct mtk_crtc *mtk_crtc)
+{
+	return mtk_crtc->lat_n ? mtk_crtc->lat_sum_us / mtk_crtc->lat_n : 0;
+}
+
+static irqreturn_t mtk_crtc_te_isr(int irq, void *data)
+{
+	struct mtk_crtc *mtk_crtc = data;
+
+	if (!mtk_crtc->te_mode || !mtk_crtc->enabled || !mtk_crtc->ddp_comp_nr)
+		return IRQ_HANDLED;
+
+	mtk_crtc->te_ts = ktime_get();
+	mtk_crtc->te_count++;
+
+	/*
+	 * Direct-link fast path: fire OVL/MUTEX/DSI directly from the TE ISR
+	 * (~20 us latency instead of 1-3 ms workqueue jitter) so the 15.1 ms
+	 * DSI transfer stays cleanly behind the panel's 16.67 ms refresh.
+	 */
+	if (cmd_fast_trigger && !cmd_memory_mode && mtk_crtc->cmd_armed &&
+	    !mtk_crtc->config_updating) {
+		int i;
+
+		if (mtk_crtc->cmd_pending_addr &&
+		    (mtk_crtc->cmd_pending_addr != mtk_crtc->cmd_prog_addr ||
+		     mtk_crtc->cmd_pending_pitch != mtk_crtc->cmd_prog_pitch ||
+		     mtk_crtc->cmd_pending_fmt != mtk_crtc->cmd_prog_fmt)) {
+			for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+				struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+				if (comp->funcs && comp->funcs->scanout_config) {
+					comp->funcs->scanout_config(comp->dev,
+								    mtk_crtc->cmd_pending_addr,
+								    mtk_crtc->cmd_pending_pitch,
+								    mtk_crtc->base.mode.hdisplay,
+								    mtk_crtc->base.mode.vdisplay,
+								    mtk_crtc->cmd_pending_fmt);
+					break;
+				}
+			}
+			mtk_crtc->cmd_prog_addr = mtk_crtc->cmd_pending_addr;
+			mtk_crtc->cmd_prog_pitch = mtk_crtc->cmd_pending_pitch;
+			mtk_crtc->cmd_prog_fmt = mtk_crtc->cmd_pending_fmt;
+		}
+
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+			mtk_ddp_comp_pre_trigger(mtk_crtc->ddp_comp[i]);
+		mtk_mutex_enable(mtk_crtc->mutex);
+		mtk_crtc->trig_count++;
+		mtk_ddp_comp_trigger(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
+		mtk_crtc_lat_record(mtk_crtc);
+		mtk_crtc->cmd_last_te = mtk_crtc->te_count;
+		mtk_crtc->cmd_armed = false;
+	}
+
+	/*
+	 * Memory-mode fast path: the RDMA already holds the armed buffer
+	 * (nothing to program), so start the DSI from the ISR as well
+	 * instead of paying the workqueue wake-up.  Frames that still need
+	 * an RDMA reprogram stay on the worker path, which keeps the FIFO
+	 * refill delay.
+	 */
+	if (cmd_isr_trigger && cmd_memory_mode && cmd_fast_trigger) {
+		/* One vblank per TE edge: this panel has no hardware vblank. */
+		drm_crtc_handle_vblank(&mtk_crtc->base);
+		/* Complete the event of the frame started at the last TE. */
+		mtk_crtc_complete_inflight_event(mtk_crtc);
+	}
+
+	if (cmd_isr_trigger && cmd_memory_mode && cmd_fast_trigger &&
+	    mtk_crtc->cmd_armed && !mtk_crtc->config_updating &&
+	    mtk_crtc->cmd_pending_addr &&
+	    mtk_crtc->cmd_pending_addr == mtk_crtc->cmd_prog_addr &&
+	    mtk_crtc->cmd_pending_pitch == mtk_crtc->cmd_prog_pitch &&
+	    mtk_crtc->cmd_pending_fmt == mtk_crtc->cmd_prog_fmt &&
+	    !mtk_ddp_comp_is_busy(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1])) {
+		mtk_mutex_enable(mtk_crtc->mutex);
+		mtk_crtc->trig_count++;
+		mtk_ddp_comp_trigger(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
+		mtk_crtc_capture_event(mtk_crtc);
+		mtk_crtc->isr_trig++;
+		mtk_crtc_lat_record(mtk_crtc);
+		mtk_crtc->cmd_last_te = mtk_crtc->te_count;
+		mtk_crtc->cmd_armed = false;
+	}
+
+	schedule_delayed_work(&mtk_crtc->cmd_mode_work, 0);
+
+	return IRQ_HANDLED;
+}
+
+static unsigned int mtk_crtc_cmd_period_ms(struct mtk_crtc *mtk_crtc)
+{
+	unsigned int vrefresh = drm_mode_vrefresh(&mtk_crtc->base.mode);
+
+	if (cmd_period_ms)
+		return cmd_period_ms;
+	if (!vrefresh)
+		return 33;
+
+	return DIV_ROUND_UP(1000, vrefresh);
+}
+
+static void mtk_crtc_cmd_mode_work(struct work_struct *work)
+{
+	struct mtk_crtc *mtk_crtc = container_of(work, struct mtk_crtc,
+						 cmd_mode_work.work);
+	struct drm_framebuffer *fb;
+	dma_addr_t addr;
+	bool need_config = false;
+	ktime_t tick_start = ktime_get();
+	unsigned int buf_idx;
+	int i;
+
+	if (!mtk_crtc->enabled)
+		return;
+
+	mtk_crtc->work_count++;
+
+	if (mtk_crtc->te_mode) {
+		u64 wlat = ktime_us_delta(ktime_get(), mtk_crtc->te_ts);
+
+		if (wlat > mtk_crtc->wlat_max_us)
+			mtk_crtc->wlat_max_us = wlat;
+	}
+
+	/* Do not touch the pipeline while an atomic commit is applying. */
+	if (mtk_crtc->config_updating) {
+		mtk_crtc->w_upd++;
+		goto resched;
+	}
+
+	/*
+	 * Fast trigger path: the TE interrupt runs the worker, which fires
+	 * the DSI immediately and prepares the *next* frame while the DSI
+	 * clocks the current one out.  The 4 ms dma_sync and the RDMA
+	 * (re)programming therefore never sit between the TE edge and the
+	 * frame trigger, which is what capped the panel at ~30 fps: the
+	 * transfer is 15.1 ms at 1120 Mbit/s and the TE period is 16.67 ms,
+	 * so only ~1.5 ms of slack exists.
+	 */
+	if (cmd_fast_trigger) {
+		bool busy;
+
+		busy = mtk_ddp_comp_is_busy(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
+
+		/* Complete the previous frame's flip before starting the next one. */
+		if (!busy && !cmd_isr_trigger)
+			mtk_drm_finish_page_flip(mtk_crtc);
+
+		if (!busy && mtk_crtc->cmd_armed &&
+		    (!mtk_crtc->te_mode || mtk_crtc->te_count != mtk_crtc->cmd_last_te)) {
+			bool did_config = false;
+
+			if (mtk_crtc->cmd_pending_addr &&
+			    (mtk_crtc->cmd_pending_addr != mtk_crtc->cmd_prog_addr ||
+			     mtk_crtc->cmd_pending_pitch != mtk_crtc->cmd_prog_pitch ||
+			     mtk_crtc->cmd_pending_fmt != mtk_crtc->cmd_prog_fmt)) {
+				for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+					struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+					if (cmd_memory_mode && comp->funcs &&
+					    comp->funcs->mem_config) {
+						ktime_t ts = ktime_get();
+
+						comp->funcs->mem_config(comp->dev,
+									mtk_crtc->cmd_pending_addr,
+									mtk_crtc->cmd_pending_pitch,
+									mtk_crtc->cmd_pending_fmt);
+						mtk_crtc->w_cfg_ms += ktime_ms_delta(ktime_get(), ts);
+						break;
+					} else if (!cmd_memory_mode && comp->funcs &&
+						   comp->funcs->scanout_config) {
+						ktime_t ts = ktime_get();
+
+						comp->funcs->scanout_config(comp->dev,
+									    mtk_crtc->cmd_pending_addr,
+									    mtk_crtc->cmd_pending_pitch,
+									    mtk_crtc->base.mode.hdisplay,
+									    mtk_crtc->base.mode.vdisplay,
+									    mtk_crtc->cmd_pending_fmt);
+						mtk_crtc->w_cfg_ms += ktime_ms_delta(ktime_get(), ts);
+						break;
+					}
+				}
+				mtk_crtc->cmd_prog_addr = mtk_crtc->cmd_pending_addr;
+				mtk_crtc->cmd_prog_pitch = mtk_crtc->cmd_pending_pitch;
+				mtk_crtc->cmd_prog_fmt = mtk_crtc->cmd_pending_fmt;
+				did_config = true;
+			}
+
+			if (!cmd_memory_mode) {
+				for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+					mtk_ddp_comp_pre_trigger(mtk_crtc->ddp_comp[i]);
+			}
+
+			mtk_mutex_enable(mtk_crtc->mutex);
+			/* Let the RDMA refill its FIFO after a buffer change. */
+			if (did_config && cmd_memory_mode)
+				usleep_range(1000, 2000);
+
+			{
+				ktime_t ts = ktime_get();
+
+				mtk_crtc->trig_count++;
+				mtk_ddp_comp_trigger(
+					mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
+				mtk_crtc->w_tail_ms += ktime_ms_delta(ktime_get(), ts);
+			}
+			mtk_crtc_lat_record(mtk_crtc);
+			mtk_crtc->cmd_last_te = mtk_crtc->te_count;
+			mtk_crtc->cmd_armed = false;
+			if (mtk_crtc->cmd_arm_fb) {
+				drm_framebuffer_put(mtk_crtc->cmd_arm_fb);
+				mtk_crtc->cmd_arm_fb = NULL;
+			}
+		} else if (busy) {
+			mtk_crtc->w_busy++;
+		}
+
+		/* Arm the next frame while the DSI is still transmitting. */
+		fb = mtk_crtc_cmd_peek_fb(mtk_crtc, &addr);
+		if (fb) {
+			if (mtk_crtc->cmd_arm_fb)
+				drm_framebuffer_put(mtk_crtc->cmd_arm_fb);
+			{
+				ktime_t ts = ktime_get();
+
+				if (cmd_sync_enable)
+					dma_sync_single_for_device(mtk_crtc->dma_dev,
+								   addr,
+								   fb->pitches[0] * fb->height,
+								   DMA_TO_DEVICE);
+				mtk_crtc->w_sync_ms += ktime_ms_delta(ktime_get(), ts);
+			}
+			mtk_crtc->cmd_arm_fb = fb;
+			mtk_crtc->cmd_pending_addr = addr;
+			mtk_crtc->cmd_pending_pitch = fb->pitches[0];
+			mtk_crtc->cmd_pending_fmt = fb->format->format;
+			mtk_crtc->cmd_armed = true;
+		} else {
+			mtk_crtc->w_nofb++;
+		}
+
+		if (mtk_crtc->te_mode && !(mtk_crtc->work_count % 120))
+			dev_info(mtk_crtc->base.dev->dev,
+				 "te=%llu work=%llu trig=%llu busy=%llu nofb=%llu upd=%llu maxms=%llu avgms=%llu syncms=%llu cfgms=%llu tailms=%llu latn=%llu latmax=%llu latus=%llu wlatmax=%llu isr=%llu\n",
+				 mtk_crtc->te_count, mtk_crtc->work_count,
+				 mtk_crtc->trig_count, mtk_crtc->w_busy,
+				 mtk_crtc->w_nofb, mtk_crtc->w_upd, mtk_crtc->w_maxms,
+				 mtk_crtc->w_sum_ms / mtk_crtc->work_count,
+				 mtk_crtc->w_sync_ms / mtk_crtc->work_count,
+				 mtk_crtc->w_cfg_ms / mtk_crtc->work_count,
+				 mtk_crtc->w_tail_ms / mtk_crtc->work_count, mtk_crtc->lat_n, mtk_crtc->lat_max_us, mtk_crtc_lat_avg(mtk_crtc), mtk_crtc->wlat_max_us, mtk_crtc->isr_trig);
+
+		/*
+		 * Do NOT re-arm the delayed work here.  queue_delayed_work()
+		 * refuses to touch a work item that is already pending, so a
+		 * timer rescheduled from inside the worker would swallow the
+		 * TE interrupt's "run now" requests and the panel would drop
+		 * to the timer rate.  The TE interrupt is the heartbeat in
+		 * this mode; a separate watchdog handles a missing TE.
+		 */
+		return;
+	}
+
+	/*
+	 * Pace the frames with the hardware.  Reprogramming the RDMA while
+	 * the DSI is still clocking out the previous frame makes that frame
+	 * switch buffers mid-stream, which shows up as the picture jumping
+	 * vertically.  Wait for the next idle window instead of guessing.
+	 */
+	if (mtk_ddp_comp_is_busy(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1])) {
+		mtk_crtc->w_busy++;
+		goto resched;
+	}
+
+	fb = mtk_crtc_cmd_peek_fb(mtk_crtc, &addr);
+	if (!fb)
+		mtk_crtc->w_nofb++;
+	if (!mtk_crtc->enabled) {
+		if (fb)
+			drm_framebuffer_put(fb);
+		return;
+	}
+
+	/*
+	 * This is the vblank callback the hardware would normally call: it
+	 * applies pending config (non shadow-register SoCs) and completes
+	 * page flips. Command mode panels get no hardware vblank, so we run
+	 * it from the trigger tick.
+	 */
+	if (cmd_ddp_irq && fb && addr != mtk_crtc->cmd_fb_addr) {
+		mtk_crtc->pending_planes = true;
+		mtk_crtc->cmd_fb_addr = addr;
+		need_config = true;
+	}
+
+	/*
+	 * Apply pending CRTC/OVL config only when the scanout buffer
+	 * changed: running ddp_config while frames are flowing breaks
+	 * the transfer. Page flips are completed every tick.
+	 */
+	if (need_config)
+		mtk_crtc_ddp_irq(&mtk_crtc->base);
+	else
+		mtk_drm_finish_page_flip(mtk_crtc);
+
+	if (!cmd_memory_mode && fb && addr != mtk_crtc->cmd_fb_addr) {
+		/*
+		 * Direct path: the OVL samples the buffer userspace rendered
+		 * (ARGB8888) and converts it to RGB888 in hardware on the way
+		 * to the DSI, exactly like the vendor pipeline does.  Nothing
+		 * is copied or converted in software.
+		 *
+		 * Mark the plane state dirty so the regular OVL/RDMA layer
+		 * configuration picks up the new address, then let
+		 * mtk_crtc_ddp_irq() below program the pipeline.
+		 */
+		mtk_crtc->pending_planes = true;
+		mtk_crtc->cmd_fb_addr = addr;
+		need_config = true;
+	}
+
+	if (cmd_memory_mode && fb &&
+	    (fb->format->format == DRM_FORMAT_RGB888 ||
+	     fb->format->format == DRM_FORMAT_BGR888)) {
+		/*
+		 * The framebuffer is already packed 24 bpp, which is exactly
+		 * what the DSI sends: give the buffer to the RDMA as-is and
+		 * skip the software conversion entirely.
+		 */
+		{
+			ktime_t ts = ktime_get();
+
+			if (cmd_sync_enable)
+				dma_sync_single_for_device(mtk_crtc->dma_dev, addr,
+							   fb->pitches[0] * fb->height,
+							   DMA_TO_DEVICE);
+			mtk_crtc->w_sync_ms += ktime_ms_delta(ktime_get(), ts);
+		}
+		/*
+		 * Only reprogram RDMA when the scanout address changed: the
+		 * address/pitch programming resets the RDMA FIFO and breaks the
+		 * in-flight transfer, so doing it every frame (even when the
+		 * same buffer is reused) caps the panel at ~half the frame rate.
+		 */
+		if (addr != mtk_crtc->cmd_fb_addr) {
+			for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+				struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+				if (comp->funcs && comp->funcs->mem_config) {
+					ktime_t ts = ktime_get();
+
+					comp->funcs->mem_config(comp->dev, addr,
+								fb->pitches[0],
+								fb->format->format);
+					mtk_crtc->w_cfg_ms += ktime_ms_delta(ktime_get(), ts);
+					break;
+				}
+			}
+			mtk_crtc->cmd_fb_addr = addr;
+		}
+	} else if (cmd_memory_mode && fb && mtk_crtc->cmd_conv_buf[0]) {
+		/*
+		 * Alternate the buffers: the previous frame is still being
+		 * clocked out of the other one by the DSI.
+		 */
+		buf_idx = mtk_crtc->cmd_conv_idx;
+		mtk_crtc->cmd_conv_idx ^= 1;
+		mtk_crtc_cmd_mode_convert(mtk_crtc, fb,
+					  mtk_crtc->cmd_conv_buf[buf_idx]);
+		dma_sync_single_for_device(mtk_crtc->dma_dev,
+					   mtk_crtc->cmd_conv_dma[buf_idx],
+					   1080 * 2400 * 3, DMA_TO_DEVICE);
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+			struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+			if (comp->funcs && comp->funcs->mem_config) {
+				comp->funcs->mem_config(comp->dev,
+							mtk_crtc->cmd_conv_dma[buf_idx],
+							fb->width * 3,
+							DRM_FORMAT_RGB888);
+				break;
+			}
+		}
+	}
+
+	if (fb)
+		drm_framebuffer_put(fb);
+
+	{
+		ktime_t ts = ktime_get();
+
+		/* Re-arm RDMA before each frame in the direct path. */
+		if (!cmd_memory_mode && mtk_crtc->ddp_comp_nr > 1)
+			mtk_ddp_comp_start(mtk_crtc->ddp_comp[1]);
+
+		/* Single-shot mutex: one software trigger per frame. */
+		mtk_mutex_enable(mtk_crtc->mutex);
+
+		/*
+		 * Give RDMA time to fill its FIFO before the DSI is told to
+		 * start pulling a frame: if 0x2C is sent while the FIFO is
+		 * still empty, the DSI FSM wedges in BUSY and cannot be
+		 * recovered in software.
+		 */
+		usleep_range(1000, 2000);
+
+		/* Then ask the DSI for one frame. */
+		mtk_crtc->trig_count++;
+		mtk_ddp_comp_trigger(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
+		mtk_crtc->w_tail_ms += ktime_ms_delta(ktime_get(), ts);
+	}
+	{
+		unsigned int d = ktime_ms_delta(ktime_get(), tick_start);
+		if (d > mtk_crtc->w_maxms)
+			mtk_crtc->w_maxms = d;
+		mtk_crtc->w_sum_ms += d;
+	}
+
+resched:
+	if (mtk_crtc->te_mode && !(mtk_crtc->work_count % 120))
+		dev_info(mtk_crtc->base.dev->dev,
+			 "te=%llu work=%llu trig=%llu busy=%llu nofb=%llu upd=%llu maxms=%llu avgms=%llu syncms=%llu cfgms=%llu tailms=%llu latn=%llu latmax=%llu latus=%llu wlatmax=%llu isr=%llu\n",
+			 mtk_crtc->te_count, mtk_crtc->work_count,
+			 mtk_crtc->trig_count, mtk_crtc->w_busy,
+			 mtk_crtc->w_nofb, mtk_crtc->w_upd, mtk_crtc->w_maxms,
+			 mtk_crtc->w_sum_ms / mtk_crtc->work_count,
+			 mtk_crtc->w_sync_ms / mtk_crtc->work_count,
+			 mtk_crtc->w_cfg_ms / mtk_crtc->work_count,
+			 mtk_crtc->w_tail_ms / mtk_crtc->work_count, mtk_crtc->lat_n, mtk_crtc->lat_max_us, mtk_crtc_lat_avg(mtk_crtc), mtk_crtc->wlat_max_us, mtk_crtc->isr_trig);
+
+	if (mtk_crtc->enabled) {
+		unsigned int period_ms = mtk_crtc_cmd_period_ms(mtk_crtc);
+		unsigned int target_ms = period_ms;
+		unsigned int elapsed_ms;
+		unsigned int delay_ms;
+
+		/*
+		 * TE and the timer must not fight over the same frame: if a
+		 * TE edge arrived since the previous frame the display is
+		 * paced by the panel, and the timer only has to act as a
+		 * watchdog (two periods out).  Without a TE edge the timer
+		 * drives the frames itself.
+		 */
+		if (mtk_crtc->te_mode &&
+		    mtk_crtc->te_count != mtk_crtc->te_seen) {
+			mtk_crtc->te_seen = mtk_crtc->te_count;
+			target_ms = period_ms * 2;
+		}
+
+		/*
+		 * Keep a fixed grid: the next frame starts target_ms after
+		 * this one did, not after the work finished.  Otherwise the
+		 * conversion time is added to every period and a 60 Hz panel
+		 * ends up at ~40 fps.
+		 */
+		elapsed_ms = ktime_ms_delta(ktime_get(), tick_start);
+		delay_ms = target_ms > elapsed_ms ? target_ms - elapsed_ms : 1;
+
+		schedule_delayed_work(&mtk_crtc->cmd_mode_work,
+				      msecs_to_jiffies(delay_ms));
+	}
+}
+
 static void mtk_crtc_destroy(struct drm_crtc *crtc)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int i;
 
+	cancel_delayed_work_sync(&mtk_crtc->cmd_mode_work);
+
+	/*
+	 * The panel keeps pulsing TE after the CRTC is torn down.  Release the
+	 * IRQ first: drm_crtc_cleanup() clears crtc->dev, and an interrupt
+	 * arriving in between would dereference it.
+	 */
+	if (mtk_crtc->te_irq > 0) {
+		mtk_crtc->te_mode = false;
+		disable_irq(mtk_crtc->te_irq);
+		devm_free_irq(mtk_crtc->te_dev, mtk_crtc->te_irq, mtk_crtc);
+		mtk_crtc->te_irq = -1;
+	}
+	if (mtk_crtc->te_gpio) {
+		gpiod_put(mtk_crtc->te_gpio);
+		mtk_crtc->te_gpio = NULL;
+	}
+
+	if (mtk_crtc->cmd_fb_cur) {
+		drm_framebuffer_put(mtk_crtc->cmd_fb_cur);
+		mtk_crtc->cmd_fb_cur = NULL;
+	}
+	for (i = 0; i < ARRAY_SIZE(mtk_crtc->cmd_conv_buf); i++) {
+		if (mtk_crtc->cmd_conv_buf[i])
+			dma_free_noncoherent(mtk_crtc->dma_dev, 1080 * 2400 * 3,
+					     mtk_crtc->cmd_conv_buf[i],
+					     mtk_crtc->cmd_conv_dma[i],
+					     DMA_TO_DEVICE);
+	}
 	mtk_mutex_put(mtk_crtc->mutex);
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	if (mtk_crtc->cmdq_client.chan) {
@@ -425,8 +1182,19 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 
 		plane_state = to_mtk_plane_state(plane->state);
 
-		/* should not enable layer before crtc enabled */
-		plane_state->pending.enable = false;
+		/*
+		 * Memory mode programs the RDMA buffer separately, so the OVL
+		 * layers stay off until the command-mode tick feeds them.
+		 *
+		 * The direct path is different: the DSI is enabled right after
+		 * this function, and switching it into command mode waits for
+		 * the first frame.  With no OVL layer enabled the pipeline never
+		 * produces one, the switch times out and the DSI FSM stays in
+		 * BUSY.  So keep the layers enabled here, the way the vendor
+		 * pipeline has them when the DSI comes up.
+		 */
+		if (cmd_memory_mode)
+			plane_state->pending.enable = false;
 		comp = mtk_ddp_comp_for_plane(crtc, plane, &local_layer);
 		if (comp)
 			mtk_ddp_comp_layer_config(comp, local_layer,
@@ -650,7 +1418,12 @@ static void mtk_crtc_ddp_irq(void *data)
 {
 	struct drm_crtc *crtc = data;
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
-	struct mtk_drm_private *priv = crtc->dev->dev_private;
+	struct mtk_drm_private *priv;
+
+	if (!crtc || !crtc->dev)
+		return;
+
+	priv = crtc->dev->dev_private;
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	struct drm_device *dev = mtk_crtc->base.dev;
@@ -797,6 +1570,12 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	drm_crtc_vblank_on(crtc);
 	mtk_crtc->enabled = true;
+	if (cmd_tick)
+		/* Let the panel init and DPHY settle before the first
+		 * frame request, otherwise the DSI FSM wedges in BUSY.
+		 */
+		schedule_delayed_work(&mtk_crtc->cmd_mode_work,
+				      msecs_to_jiffies(100));
 }
 
 static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -810,6 +1589,17 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_dbg_driver(dev, "%s %d\n", __func__, crtc->base.id);
 	if (!mtk_crtc->enabled)
 		return;
+
+	/*
+	 * Do NOT cancel_delayed_work_sync() here: the tick takes the plane
+	 * lock, and the atomic commit that called us holds it until
+	 * commit_tail returns - waiting for the work would deadlock
+	 * (reproduced by Xorg: fb_blank -> dpms off -> crtc disable, Xorg
+	 * stuck forever in D state). Clear ->enabled first, stop re-arming,
+	 * and let a work instance already waiting on the lock bail out.
+	 */
+	mtk_crtc->enabled = false;
+	cancel_delayed_work(&mtk_crtc->cmd_mode_work);
 
 	/* Set all pending plane state to disabled */
 	for (i = 0; i < mtk_crtc->layer_nr; i++) {
@@ -830,8 +1620,13 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 				   mtk_crtc->cmdq_vblank_cnt == 0,
 				   msecs_to_jiffies(500));
 #endif
-	/* Wait for planes to be disabled */
-	drm_crtc_wait_one_vblank(crtc);
+	/*
+	 * Wait for planes to be disabled.  Skip the wait during system
+	 * shutdown/reboot: the DSI/TE vblank source may already be off, so
+	 * the wait only times out and triggers a vblank WARN.
+	 */
+	if (system_state == SYSTEM_RUNNING)
+		drm_crtc_wait_one_vblank(crtc);
 
 	drm_crtc_vblank_off(crtc);
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
@@ -860,6 +1655,8 @@ static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct drm_device *dev = mtk_crtc->base.dev;
 	unsigned long flags;
+
+	mtk_crtc_cmd_cache_fb(mtk_crtc);
 
 	if (mtk_crtc->event && mtk_crtc_state->base.event)
 		drm_err(dev, "new event while there is still a pending event\n");
@@ -1067,6 +1864,17 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 	mtk_crtc->mmsys_dev = priv->mmsys_dev;
 	mtk_crtc->mmsys_priv = priv;
 
+	mtk_crtc->dma_dev = mtk_ddp_comp_dma_dev_get(&priv->ddp_comp[path[0]]);
+
+	for (i = 0; i < ARRAY_SIZE(mtk_crtc->cmd_conv_buf) && cmd_memory_mode; i++) {
+		mtk_crtc->cmd_conv_buf[i] =
+			dma_alloc_noncoherent(mtk_crtc->dma_dev, 1080 * 2400 * 3,
+					      &mtk_crtc->cmd_conv_dma[i],
+					      DMA_TO_DEVICE, GFP_KERNEL);
+	}
+	INIT_DELAYED_WORK(&mtk_crtc->cmd_mode_work, mtk_crtc_cmd_mode_work);
+	spin_lock_init(&mtk_crtc->cmd_fb_lock);
+
 	mtk_crtc->mutex = mtk_mutex_get(priv->mutex_dev);
 	if (IS_ERR(mtk_crtc->mutex)) {
 		ret = PTR_ERR(mtk_crtc->mutex);
@@ -1092,9 +1900,6 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 			if (comp->funcs->ctm_set)
 				has_ctm = true;
 		}
-
-		mtk_ddp_comp_register_vblank_cb(comp, mtk_crtc_ddp_irq,
-						&mtk_crtc->base);
 	}
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
@@ -1111,16 +1916,22 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 			return ret;
 	}
 
-	/*
-	 * Default to use the first component as the dma dev.
-	 * In the case of ovl_adaptor sub driver, it needs to use the
-	 * dma_dev_get function to get representative dma dev.
-	 */
-	mtk_crtc->dma_dev = mtk_ddp_comp_dma_dev_get(&priv->ddp_comp[path[0]]);
-
 	ret = mtk_crtc_init(drm_dev, mtk_crtc, crtc_i);
 	if (ret < 0)
 		return ret;
+
+	/*
+	 * Register the vblank/IRQ callbacks only after drm_crtc_init() has
+	 * initialised crtc->dev.  A pending OVL/RDMA interrupt arriving while
+	 * the CRTC is still being constructed would otherwise dereference a
+	 * not-yet-initialised CRTC in mtk_crtc_ddp_irq().
+	 */
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+		mtk_ddp_comp_register_vblank_cb(comp, mtk_crtc_ddp_irq,
+						&mtk_crtc->base);
+	}
 
 	if (gamma_lut_size)
 		drm_mode_crtc_set_gamma_size(&mtk_crtc->base, gamma_lut_size);
@@ -1148,11 +1959,23 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 						 i,
 						 &mtk_crtc->cmdq_event);
 		if (ret) {
+			/*
+			 * No mainline "mediatek,gce-events" property: leave the
+			 * channel alone.  Forcing a vendor event here (0x1b2,
+			 * disp_mutex0_eof) keeps the channel allocated, but the
+			 * command-mode flip completion is then skipped and every
+			 * atomic commit waits the full 10 s flip_done timeout.
+			 */
+		}
+		if (ret) {
 			dev_dbg(dev, "mtk_crtc %d failed to get mediatek,gce-events property\n",
 				drm_crtc_index(&mtk_crtc->base));
 			mbox_free_channel(mtk_crtc->cmdq_client.chan);
 			mtk_crtc->cmdq_client.chan = NULL;
 		} else {
+			dev_info(dev, "mtk_crtc %d: CMDQ active, event 0x%x\n",
+				 drm_crtc_index(&mtk_crtc->base),
+				 mtk_crtc->cmdq_event);
 			ret = cmdq_pkt_create(&mtk_crtc->cmdq_client,
 					      &mtk_crtc->cmdq_handle,
 					      PAGE_SIZE);
@@ -1193,5 +2016,35 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 		mtk_crtc->ddp_comp_nr++;
 	}
 
+	/*
+	 * The "te-gpios" property lives on the mmsys node, but the GPIO and the
+	 * IRQ must be owned by this module: the mmsys device belongs to a
+	 * different driver, so devm resources attached to it would survive an
+	 * rmmod of mediatek_drm and leave a dangling interrupt handler behind.
+	 */
+	if (te_pacing) {
+		mtk_crtc->te_gpio = fwnode_gpiod_get_index(
+			of_fwnode_handle(mtk_crtc->mmsys_dev->of_node),
+			"te", 0, GPIOD_IN, "x676b-te");
+		if (IS_ERR(mtk_crtc->te_gpio))
+			mtk_crtc->te_gpio = NULL;
+	}
+	if (mtk_crtc->te_gpio) {
+		mtk_crtc->te_dev = dev;
+		mtk_crtc->te_irq = gpiod_to_irq(mtk_crtc->te_gpio);
+		if (mtk_crtc->te_irq > 0) {
+			if (!devm_request_irq(dev, mtk_crtc->te_irq,
+					      mtk_crtc_te_isr,
+					      IRQF_TRIGGER_RISING,
+					      "x676b-te", mtk_crtc)) {
+				mtk_crtc->te_mode = true;
+				dev_info(dev, "command mode frames paced by TE (irq %d)\n",
+					 mtk_crtc->te_irq);
+			} else {
+				mtk_crtc->te_irq = -1;
+			}
+		}
+	}
+	
 	return 0;
 }

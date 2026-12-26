@@ -375,6 +375,9 @@ enum {
 	 */
 	HCI_QUIRK_BROKEN_READ_PAGE_SCAN_TYPE,
 
+	/* When this quirk is set, HCI_OP_READ_SYNC_TRAIN_PARAMS is skipped. */
+	HCI_QUIRK_BROKEN_READ_SYNC_TRAIN_PARAMS,
+
 	__HCI_NUM_QUIRKS,
 };
 

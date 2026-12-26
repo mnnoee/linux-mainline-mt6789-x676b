@@ -170,6 +170,66 @@ void mtk_rdma_clk_disable(struct device *dev)
 	clk_disable_unprepare(rdma->clk);
 }
 
+/*
+ * MT6789 command mode: the vendor DRM lets RDMA read the scanout buffer
+ * from DRAM directly instead of pulling it through OVL. Verified on
+ * hardware: this is what actually feeds the DSI frame request.
+ */
+void mtk_rdma_set_memory(struct device *dev, dma_addr_t addr,
+			 unsigned int pitch, unsigned int format)
+{
+	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+	u32 mem_con;
+
+	switch (format) {
+	case DRM_FORMAT_RGB565:
+		mem_con = MEM_MODE_INPUT_FORMAT_RGB565 | MEM_MODE_INPUT_SWAP;
+		break;
+	case DRM_FORMAT_RGB888:
+		/*
+		 * The RDMA "RGB888" mode feeds the panel in BGR order: measured
+		 * on the X676B with uniform red/green/blue fills (red came out
+		 * blue and vice versa).  Ask for the byte swap so an RGB888
+		 * buffer reaches the panel as RGB.
+		 */
+		mem_con = MEM_MODE_INPUT_FORMAT_RGB888 | MEM_MODE_INPUT_SWAP;
+		break;
+	case DRM_FORMAT_BGR888:
+		mem_con = MEM_MODE_INPUT_FORMAT_RGB888;
+		break;
+	/*
+	 * Vendor mapping (mtk_disp_rdma.c in the Xiaomi 5.10 tree): XRGB8888
+	 * and ARGB8888 use the RGBA8888 input mode, while RGBX8888/RGBA8888
+	 * use ARGB8888.  The opposite order made a 32 bpp buffer scan out
+	 * with the wrong channels (a red fbdev showed up white).
+	 */
+	case DRM_FORMAT_ARGB8888:
+	case DRM_FORMAT_XRGB8888:
+	default:
+		mem_con = MEM_MODE_INPUT_FORMAT_RGBA8888;
+		break;
+	case DRM_FORMAT_RGBX8888:
+	case DRM_FORMAT_RGBA8888:
+		mem_con = MEM_MODE_INPUT_FORMAT_ARGB8888;
+		break;
+	case DRM_FORMAT_BGRX8888:
+	case DRM_FORMAT_BGRA8888:
+		mem_con = MEM_MODE_INPUT_FORMAT_ARGB8888 | MEM_MODE_INPUT_SWAP;
+		break;
+	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_XBGR8888:
+		mem_con = MEM_MODE_INPUT_FORMAT_RGBA8888 | MEM_MODE_INPUT_SWAP;
+		break;
+	}
+
+	writel(mem_con, rdma->regs + DISP_RDMA_MEM_CON);
+	writel(pitch, rdma->regs + DISP_RDMA_MEM_SRC_PITCH);
+	writel(lower_32_bits(addr), rdma->regs + DISP_RDMA_MEM_START_ADDR);
+	/* Bit 8 is required on MT6789 in addition to MODE_MEMORY. */
+	writel(RDMA_ENGINE_EN | RDMA_MODE_MEMORY | BIT(8),
+	       rdma->regs + DISP_REG_RDMA_GLOBAL_CON);
+}
+
 void mtk_rdma_start(struct device *dev)
 {
 	rdma_update_bits(dev, DISP_REG_RDMA_GLOBAL_CON, RDMA_ENGINE_EN,
@@ -194,6 +254,23 @@ void mtk_rdma_config(struct device *dev, unsigned int width,
 			   DISP_REG_RDMA_SIZE_CON_0, 0xfff);
 	mtk_ddp_write_mask(cmdq_pkt, height, &rdma->cmdq_reg, rdma->regs,
 			   DISP_REG_RDMA_SIZE_CON_1, 0xfffff);
+
+	/*
+	 * Default to direct-link (OVL -> RDMA): clear any stale memory-mode
+	 * state left by the bootloader or an earlier memory-mode session.
+	 * If cmd_memory_mode=1 is active, mtk_rdma_set_memory() will
+	 * re-enable RDMA_MODE_MEMORY before the first frame.
+	 */
+	mtk_ddp_write_mask(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs,
+			   DISP_REG_RDMA_SIZE_CON_0, 0xff0000);
+	mtk_ddp_write_relaxed(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs,
+			      DISP_RDMA_MEM_SRC_PITCH);
+	mtk_ddp_write_relaxed(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs,
+			      DISP_RDMA_MEM_CON);
+	mtk_ddp_write_relaxed(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs,
+			      DISP_RDMA_MEM_START_ADDR);
+	mtk_ddp_write_mask(cmdq_pkt, BIT(8), &rdma->cmdq_reg, rdma->regs,
+			   DISP_REG_RDMA_GLOBAL_CON, RDMA_MODE_MEMORY | BIT(8));
 
 	if (rdma->fifo_size)
 		rdma_fifo_size = rdma->fifo_size;
@@ -382,6 +459,13 @@ static const struct mtk_disp_rdma_data mt2701_rdma_driver_data = {
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
 
+static const struct mtk_disp_rdma_data mt6789_rdma_driver_data = {
+	.fifo_size = SZ_32K + SZ_8K + SZ_4K + SZ_2K + SZ_1K +
+		     SZ_512 + SZ_256 + SZ_64 + SZ_32,
+	.formats = mt8173_formats,
+	.num_formats = ARRAY_SIZE(mt8173_formats),
+};
+
 static const struct mtk_disp_rdma_data mt8173_rdma_driver_data = {
 	.fifo_size = SZ_8K,
 	.formats = mt8173_formats,
@@ -403,6 +487,8 @@ static const struct mtk_disp_rdma_data mt8195_rdma_driver_data = {
 static const struct of_device_id mtk_disp_rdma_driver_dt_match[] = {
 	{ .compatible = "mediatek,mt2701-disp-rdma",
 	  .data = &mt2701_rdma_driver_data},
+	{ .compatible = "mediatek,mt6789-disp-rdma",
+	  .data = &mt6789_rdma_driver_data},
 	{ .compatible = "mediatek,mt8173-disp-rdma",
 	  .data = &mt8173_rdma_driver_data},
 	{ .compatible = "mediatek,mt8183-disp-rdma",

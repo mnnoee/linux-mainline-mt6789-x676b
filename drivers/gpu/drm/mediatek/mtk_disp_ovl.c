@@ -30,6 +30,8 @@
 #define OVL_LAYER_SMI_ID_EN				BIT(0)
 #define OVL_BGCLR_SEL_IN				BIT(2)
 #define OVL_LAYER_AFBC_EN(n)				BIT(4+n)
+#define OVL_GCLAST_EN					BIT(24)
+#define OVL_OUTPUT_CLAMP				BIT(26)
 #define DISP_REG_OVL_ROI_BGCLR			0x0028
 #define DISP_REG_OVL_SRC_CON			0x002c
 #define DISP_REG_OVL_CON(n)			(0x0030 + 0x20 * (n))
@@ -261,14 +263,35 @@ void mtk_ovl_start(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
-	if (ovl->data->smi_id_en) {
-		unsigned int reg;
+	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_RST);
+	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_INTSTA);
+	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_RST);
 
-		reg = readl(ovl->regs + DISP_REG_OVL_DATAPATH_CON);
-		reg = reg | OVL_LAYER_SMI_ID_EN;
+	if (ovl->data->smi_id_en) {
+		/* Clear OVL_BGCLR_SEL_IN (no upstream OVL0_2L in direct path) */
+		unsigned int reg = OVL_LAYER_SMI_ID_EN | OVL_GCLAST_EN |
+				   OVL_OUTPUT_CLAMP;
 		writel_relaxed(reg, ovl->regs + DISP_REG_OVL_DATAPATH_CON);
 	}
+	/*
+	 * Direct-link scans out layer 0 only; clear any bootloader layer 1.
+	 * Do not enable layer 0 here: its address register still holds the
+	 * bootloader's physical framebuffer until the plane config runs, and
+	 * with the IOMMU attached that stale physical address raises a
+	 * translation fault.  mtk_ovl_layer_on() (or mtk_ovl_set_scanout())
+	 * programs the new IOVA and enables the layer afterwards.
+	 */
+	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_RDMA_CTRL(1));
+	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_SRC_CON);
 	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_EN);
+}
+
+void mtk_ovl_pre_trigger(struct device *dev)
+{
+	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+
+	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_RST);
+	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_RST);
 }
 
 void mtk_ovl_stop(struct device *dev)
@@ -308,6 +331,66 @@ static void mtk_ovl_set_bit_depth(struct device *dev, int idx, u32 format,
 	mtk_ddp_write_mask(cmdq_pkt, OVL_CON_CLRFMT_BIT_DEPTH(bit_depth, idx),
 			   &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_CLRFMT_EXT,
 			   OVL_CON_CLRFMT_BIT_DEPTH_MASK(idx));
+}
+
+/*
+ * MT6789 direct path: point both overlay layers at the scanout buffer.
+ * ddp_config only runs on atomic commits, but a command-mode panel needs
+ * the layer programmed before the very first frame trigger.
+ */
+static u32 mtk_ovl_scanout_con(struct mtk_disp_ovl *ovl, unsigned int format)
+{
+	switch (format) {
+	case DRM_FORMAT_RGB888:
+		return OVL_CON_CLRFMT_RGB888(ovl) | OVL_CON_ALPHA;
+	case DRM_FORMAT_BGR888:
+		return OVL_CON_CLRFMT_RGB888(ovl) | OVL_CON_BYTE_SWAP | OVL_CON_ALPHA;
+	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_XBGR8888:
+		return OVL_CON_CLRFMT_ARGB8888 | OVL_CON_BYTE_SWAP | OVL_CON_ALPHA;
+	case DRM_FORMAT_BGRA8888:
+	case DRM_FORMAT_BGRX8888:
+		return OVL_CON_CLRFMT_RGBA8888 | OVL_CON_BYTE_SWAP | OVL_CON_ALPHA;
+	case DRM_FORMAT_RGBA8888:
+	case DRM_FORMAT_RGBX8888:
+		return OVL_CON_CLRFMT_RGBA8888 | OVL_CON_ALPHA;
+	case DRM_FORMAT_ARGB8888:
+	case DRM_FORMAT_XRGB8888:
+	default:
+		return OVL_CON_CLRFMT_ARGB8888 | OVL_CON_ALPHA;
+	}
+}
+
+void mtk_ovl_set_scanout(struct device *dev, dma_addr_t addr,
+			 unsigned int pitch, unsigned int width,
+			 unsigned int height, unsigned int format)
+{
+	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+	u32 con = mtk_ovl_scanout_con(ovl, format);
+	unsigned int i = 0;
+
+	/* Keep DATAPATH_CON clean (no OVL_BGCLR_SEL_IN) and enable Layer 0 only */
+	writel_relaxed(OVL_LAYER_SMI_ID_EN | OVL_GCLAST_EN | OVL_OUTPUT_CLAMP,
+		       ovl->regs + DISP_REG_OVL_DATAPATH_CON);
+	{
+		mtk_ddp_write_relaxed(NULL, con, &ovl->cmdq_reg, ovl->regs,
+				      DISP_REG_OVL_CON(i));
+		mtk_ddp_write_relaxed(NULL,
+				      (pitch & GENMASK(15, 0)) | OVL_CONST_BLEND,
+				      &ovl->cmdq_reg, ovl->regs,
+				      DISP_REG_OVL_PITCH(i));
+		mtk_ddp_write_relaxed(NULL, (height << 16) | width,
+				      &ovl->cmdq_reg, ovl->regs,
+				      DISP_REG_OVL_SRC_SIZE(i));
+		mtk_ddp_write_relaxed(NULL, 0, &ovl->cmdq_reg, ovl->regs,
+				      DISP_REG_OVL_OFFSET(i));
+		mtk_ddp_write_relaxed(NULL, lower_32_bits(addr), &ovl->cmdq_reg,
+				      ovl->regs, DISP_REG_OVL_ADDR(ovl, i));
+		mtk_ddp_write_relaxed(NULL, 0x1, &ovl->cmdq_reg, ovl->regs,
+				      DISP_REG_OVL_RDMA_CTRL(i));
+		writel_relaxed(BIT(0), ovl->regs + DISP_REG_OVL_SRC_CON);
+	}
+	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_EN);
 }
 
 void mtk_ovl_config(struct device *dev, unsigned int w,
@@ -637,6 +720,29 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 	priv->data = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, priv);
 
+	/*
+	 * The bootloader leaves OVL enabled with its own physical framebuffer
+	 * address in the layer registers.  Once LARB0 gets MMU_EN (as soon as
+	 * the runtime-PM/device link to the LARB is activated) that stale
+	 * physical address is translated by the IOMMU and raises a fault
+	 * before the first modeset.  Stop OVL before enabling runtime PM or
+	 * registering the component; the display domain/clock are still kept
+	 * on by the bootloader/SMI-common at this point.
+	 */
+	ret = clk_prepare_enable(priv->clk);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to enable ovl clk\n");
+	writel_relaxed(0x0, priv->regs + DISP_REG_OVL_INTEN);
+	writel_relaxed(0x0, priv->regs + DISP_REG_OVL_EN);
+	writel_relaxed(0x0, priv->regs + DISP_REG_OVL_SRC_CON);
+	writel_relaxed(0x0, priv->regs + DISP_REG_OVL_RDMA_CTRL(1));
+	writel_relaxed(0x0, priv->regs + DISP_REG_OVL_INTSTA);
+	writel_relaxed(0x1, priv->regs + DISP_REG_OVL_RST);
+	writel_relaxed(0x0, priv->regs + DISP_REG_OVL_RST);
+	writel_relaxed(0x0, priv->regs + DISP_REG_OVL_INTEN);
+	writel_relaxed(0x0, priv->regs + DISP_REG_OVL_INTSTA);
+	clk_disable_unprepare(priv->clk);
+
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
 	if (ret < 0)
@@ -710,6 +816,19 @@ static const struct mtk_disp_ovl_data mt8183_ovl_2l_driver_data = {
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
 
+static const struct mtk_disp_ovl_data mt6789_ovl_driver_data = {
+	.addr = DISP_REG_OVL_ADDR_MT8173,
+	.gmc_bits = 10,
+	.layer_nr = 4,
+	.fmt_rgb565_is_0 = true,
+	.smi_id_en = true,
+	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
+		       BIT(DRM_MODE_BLEND_COVERAGE) |
+		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
+	.formats = mt8173_formats,
+	.num_formats = ARRAY_SIZE(mt8173_formats),
+};
+
 static const struct mtk_disp_ovl_data mt8192_ovl_driver_data = {
 	.addr = DISP_REG_OVL_ADDR_MT8173,
 	.gmc_bits = 10,
@@ -764,6 +883,8 @@ static const struct of_device_id mtk_disp_ovl_driver_dt_match[] = {
 	  .data = &mt8183_ovl_2l_driver_data},
 	{ .compatible = "mediatek,mt8192-disp-ovl",
 	  .data = &mt8192_ovl_driver_data},
+	{ .compatible = "mediatek,mt6789-disp-ovl",
+	  .data = &mt6789_ovl_driver_data},
 	{ .compatible = "mediatek,mt8192-disp-ovl-2l",
 	  .data = &mt8192_ovl_2l_driver_data},
 	{ .compatible = "mediatek,mt8195-disp-ovl",

@@ -299,6 +299,16 @@ config DRM_PANEL_ILITEK_ILI7807S
 
 	  If M is selected the module will be called panel-ilitek-ili7807s.
 
+config DRM_PANEL_ILITEK_ILI7835
+	tristate "Ilitek ILI7835-based AMOLED panels"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y if you want to enable support for panels based on the
+	  Ilitek ILI7835 DDIC, such as the 1080x2400 AMOLED panel found
+	  in the Infinix Note 12 Pro (X676B).
+
 config DRM_PANEL_ILITEK_ILI7836A
 	tristate "Ilitek ILI7836A-based panels"
 	depends on OF

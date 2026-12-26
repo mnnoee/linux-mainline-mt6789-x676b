@@ -122,6 +122,18 @@ config BATTERY_CHAGALL
 	  This driver can also be built as a module. If so, the module will be
 	  called chagall-battery.
 
+config BATTERY_MT6358
+	tristate "MediaTek MT6358/MT6366 PMIC battery monitor"
+	depends on MFD_MT6397
+	help
+	  Say Y here to report the battery voltage from the NAG ADC of the
+	  MT6358/MT6366 PMIC and estimate the state of charge from the
+	  open circuit voltage. Charging status is taken from the charger
+	  power supply referenced by the "power-supplies" property.
+
+	  This driver can also be built as a module. If so, the module will
+	  be called mt6358_battery.
+
 config BATTERY_CPCAP
 	tristate "Motorola CPCAP PMIC battery driver"
 	depends on MFD_CPCAP && IIO
@@ -990,6 +1002,80 @@ config CHARGER_RT9471
 
 	  This driver can also be built as a module. If so, the module will be
 	  called rt9471.
+
+config X676B_FGADC
+	tristate "MT6358 FGADC fuel gauge (X676B)"
+	depends on POWER_SUPPLY
+	help
+	  Minimal fuel gauge for the MT6358 PMIC on the Infinix X676B
+	  (MT6789). Reads the instantaneous FGADC current
+	  (RG_FGADC_CUR_CON0) and the coulomb counter (CAR) through the
+	  PMIC regmap and exposes them as power_supply "x676b-gauge"
+	  (CURRENT_NOW in uA, CHARGE_COUNTER in uAh).
+
+	  The driver is read-only with respect to charging: it never
+	  raises VBUS and never writes charger registers. It only performs
+	  the FGADC data latch handshake used by the vendor driver.
+
+	  Calibration (r_fg_value, car_tune_value) can be supplied through
+	  the device tree; defaults of 100/1000 are used otherwise.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called x676b_fgadc.
+
+config X676B_BATTERY_ALGO
+	tristate "MediaTek battery algorithm (X676B)"
+	depends on POWER_SUPPLY
+	help
+	  Standalone port of the MediaTek mtk_battery_algo.c fuel-gauge
+	  algorithm for the Infinix X676B (MT6789). It runs on top of the
+	  existing mt6358_battery, x676b_fgadc, x676b-battery and rt9471
+	  power supplies and exposes a separate "x676b_battery_algo"
+	  device for side-by-side comparison with mt6358_battery.
+
+	  The module is read-only with respect to the charging path and
+	  does not bring in mtk_battery_daemon, charger_class or
+	  adapter_class.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called x676b_battery_algo.
+
+config X676B_RFC_TA
+	tristate "Richtek RFC TA transport (X676B)"
+	depends on I2C
+	help
+	  Transport driver for the Richtek RFC TA reached over USB D+/D-
+	  (i2c7, address 0x1b) on the Infinix X676B. Implements the
+	  CRC-8 framing recovered from the stock driver. The DPDM switch,
+	  authentication and power writes are not enabled.
+
+config X676B_FC_SAFETY
+	tristate "X676B fast-charge safety supervisor"
+	depends on IIO && THERMAL && POWER_SUPPLY
+	help
+	  Safety supervisor for the Infinix X676B fast-charge stack.
+	  It reads battery, PCB and HL7138 die temperatures and decides
+	  whether high-power charging (above 5 V) may be enabled.
+
+	  High power stays disabled unless every gate is implemented and
+	  valid (TA temperature, cable resistance and authentication are
+	  not implemented yet), so this driver never raises VBUS.
+
+config CHARGER_HL7138
+	tristate "Richtek HL7138 2:1 charge pump driver"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Driver for the Richtek HL7138 2:1 charge pump used on the
+	  Infinix X676B (MT6789). Stage 1 provides register access, ADC
+	  readout, hardware protection programming and IRQ logging.
+
+	  The pump itself is never enabled by this driver: high-power
+	  charging is owned by the x676b fast-charge layer and is gated
+	  by its safety checks.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called hl7138.
 
 config CHARGER_RT9756
 	tristate "Richtek RT9756 smart cap divider charger driver"

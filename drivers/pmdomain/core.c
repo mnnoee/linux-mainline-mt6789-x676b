@@ -3571,6 +3571,8 @@ err:
  */
 int genpd_dev_pm_attach(struct device *dev)
 {
+	bool power_on = true;
+
 	if (!dev->of_node)
 		return 0;
 
@@ -3582,7 +3584,11 @@ int genpd_dev_pm_attach(struct device *dev)
 				       "#power-domain-cells") != 1)
 		return 0;
 
-	return __genpd_dev_pm_attach(dev, dev, 0, 1, true);
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6789-consys") ||
+	    of_device_is_compatible(dev->of_node, "mediatek,mddriver"))
+		power_on = false;
+
+	return __genpd_dev_pm_attach(dev, dev, 0, 1, power_on);
 }
 EXPORT_SYMBOL_GPL(genpd_dev_pm_attach);
 

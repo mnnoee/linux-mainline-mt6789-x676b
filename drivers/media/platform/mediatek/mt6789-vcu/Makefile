@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+ccflags-y += -I$(src)
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU) += mtk_vcu.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_V4L2) += mtk_vcu_v4l2.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_MPEG2) += mtk_vcu_mpeg2.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_MPEG4) += mtk_vcu_mpeg4.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_VENC) += mtk_vcu_venc.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_VENC_H264) += mtk_vcu_venc_h264.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_VENC_HEVC) += mtk_vcu_venc_hevc.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_VENC_V4L2) += mtk_vcu_venc_v4l2.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_H264) += mtk_vcu_h264.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_HEVC) += mtk_vcu_hevc.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_VP8) += mtk_vcu_vp8.o
+obj-$(CONFIG_VIDEO_MEDIATEK_MT6789_VCU_VP9) += mtk_vcu_vp9.o

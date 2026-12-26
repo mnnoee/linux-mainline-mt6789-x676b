@@ -3109,7 +3109,12 @@ static int msdc_drv_probe(struct platform_device *pdev)
 		host->dma_mask = DMA_BIT_MASK(36);
 	else
 		host->dma_mask = DMA_BIT_MASK(32);
-	mmc_dev(mmc)->dma_mask = &host->dma_mask;
+
+	ret = dma_set_mask_and_coherent(mmc_dev(mmc), host->dma_mask);
+	if (ret) {
+		dev_err(&pdev->dev, "failed to set DMA mask: %d\n", ret);
+		goto release_mem;
+	}
 
 	host->timeout_clks = 3 * 1048576;
 	host->dma.gpd = dma_alloc_coherent(&pdev->dev,

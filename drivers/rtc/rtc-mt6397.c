@@ -238,6 +238,53 @@ exit:
 	return ret;
 }
 
+#define MTK_RTC_SPAR0		0x0030
+
+static int mtk_rtc_spar0_read(void *priv, unsigned int off, void *val, size_t bytes)
+{
+	struct mt6397_rtc *rtc = priv;
+	u8 *buf = val;
+	u32 reg = 0;
+	int ret;
+	size_t i;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_read(rtc->regmap, rtc->addr_base + MTK_RTC_SPAR0, &reg);
+	mutex_unlock(&rtc->lock);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < bytes && (off + i) < 2; i++)
+		buf[i] = (reg >> ((off + i) * 8)) & 0xff;
+
+	return 0;
+}
+
+static int mtk_rtc_spar0_write(void *priv, unsigned int off, void *val, size_t bytes)
+{
+	struct mt6397_rtc *rtc = priv;
+	u8 *buf = val;
+	u32 mask = 0, data = 0;
+	int ret;
+	size_t i;
+
+	for (i = 0; i < bytes && (off + i) < 2; i++) {
+		mask |= 0xffu << ((off + i) * 8);
+		data |= ((u32)buf[i]) << ((off + i) * 8);
+	}
+	if (!mask)
+		return 0;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + MTK_RTC_SPAR0,
+				 mask, data);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+
+	return ret;
+}
+
 static const struct rtc_class_ops mtk_rtc_ops = {
 	.read_time  = mtk_rtc_read_time,
 	.set_time   = mtk_rtc_set_time,
@@ -382,7 +429,27 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 
 	nvmem_cfg.priv = rtc;
 
-	return devm_rtc_nvmem_register(rtc->rtc_dev, &nvmem_cfg);
+	ret = devm_rtc_nvmem_register(rtc->rtc_dev, &nvmem_cfg);
+	if (ret)
+		return ret;
+
+	{
+		struct nvmem_config spar0_cfg = {
+			.name = "mt6397-rtc-nvmem",
+			.word_size = 1,
+			.stride = 1,
+			.size = 2,
+			.reg_read = mtk_rtc_spar0_read,
+			.reg_write = mtk_rtc_spar0_write,
+			.priv = rtc,
+		};
+
+		ret = devm_rtc_nvmem_register(rtc->rtc_dev, &spar0_cfg);
+		if (ret)
+			dev_warn(&pdev->dev, "Failed to register RTC SPAR0 nvmem: %d\n", ret);
+	}
+
+	return 0;
 }
 
 #ifdef CONFIG_PM_SLEEP

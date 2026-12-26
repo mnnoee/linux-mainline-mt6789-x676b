@@ -249,6 +249,13 @@ static int mtk_musb_set_mode(struct musb *musb, u8 mode)
 	}
 
 	mtk_otg_switch_set(glue, new_role);
+
+	musb->port_mode = (mode == MUSB_HOST) ? MUSB_HOST : MUSB_PERIPHERAL;
+	musb_start(musb);
+
+	if (mode == MUSB_PERIPHERAL && musb->softconnect)
+		schedule_delayed_work(&musb->gadget_work, 0);
+
 	return 0;
 }
 

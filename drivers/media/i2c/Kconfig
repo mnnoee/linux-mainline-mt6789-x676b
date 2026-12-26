@@ -1854,3 +1854,14 @@ source "drivers/media/i2c/maxim-serdes/Kconfig"
 endmenu
 
 endif # VIDEO_DEV
+
+
+config VIDEO_X676B_CAM_SENSOR
+	tristate "X676B (MT6789) camera sensors"
+	depends on I2C && VIDEO_DEV
+	depends on VIDEO_X676B_CAM_MCLK
+	help
+	  Bring-up driver for the S5KHM6SX, HI1631Q and GC02M1 sensors on
+	  the Infinix X676B.  It powers the sensors, reads their chip IDs
+	  and registers V4L2 subdevices.  Streaming is done through the
+	  x676b-cam SENINF + CAMSV receiver.

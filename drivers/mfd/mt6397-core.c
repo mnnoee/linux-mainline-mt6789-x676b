@@ -209,6 +209,12 @@ static const struct mfd_cell mt6331_mt6332_devs[] = {
 	},
 };
 
+static const struct resource mt6358_accdet_resources[] = {
+	DEFINE_RES_IRQ_NAMED(MT6358_IRQ_ACCDET, "ACCDET_IRQ"),
+	DEFINE_RES_IRQ_NAMED(MT6358_IRQ_ACCDET_EINT0, "ACCDET_EINT0"),
+	DEFINE_RES_IRQ_NAMED(MT6358_IRQ_ACCDET_EINT1, "ACCDET_EINT1"),
+};
+
 static const struct mfd_cell mt6358_devs[] = {
 	{
 		.name = "mt6359-auxadc",
@@ -216,6 +222,11 @@ static const struct mfd_cell mt6358_devs[] = {
 	}, {
 		.name = "mt6358-regulator",
 		.of_compatible = "mediatek,mt6358-regulator"
+	}, {
+		.name = "mediatek,pmic-accdet",
+		.of_compatible = "mediatek,mt6358-accdet",
+		.num_resources = ARRAY_SIZE(mt6358_accdet_resources),
+		.resources = mt6358_accdet_resources,
 	}, {
 		.name = "mt6358-rtc",
 		.num_resources = ARRAY_SIZE(mt6358_rtc_resources),
@@ -225,10 +236,19 @@ static const struct mfd_cell mt6358_devs[] = {
 		.name = "mt6358-sound",
 		.of_compatible = "mediatek,mt6358-sound"
 	}, {
+		.name = "mt6358-efuse",
+		.of_compatible = "mediatek,mt6358-efuse",
+	}, {
 		.name = "mt6358-keys",
 		.num_resources = ARRAY_SIZE(mt6358_keys_resources),
 		.resources = mt6358_keys_resources,
 		.of_compatible = "mediatek,mt6358-keys"
+	}, {
+		.name = "mt6358-battery",
+		.of_compatible = "mediatek,mt6358-battery"
+	}, {
+		.name = "mt6358-fgadc",
+		.of_compatible = "mediatek,mt6358-fgadc"
 	},
 };
 

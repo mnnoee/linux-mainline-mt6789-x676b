@@ -58,6 +58,14 @@ struct mtk_ddp_comp_funcs {
 		       unsigned int bpc, struct cmdq_pkt *cmdq_pkt);
 	void (*start)(struct device *dev);
 	void (*stop)(struct device *dev);
+	void (*pre_trigger)(struct device *dev);
+	void (*trigger)(struct device *dev);
+	bool (*is_busy)(struct device *dev);
+	void (*mem_config)(struct device *dev, dma_addr_t addr,
+			   unsigned int pitch, unsigned int format);
+	void (*scanout_config)(struct device *dev, dma_addr_t addr,
+			       unsigned int pitch, unsigned int width,
+			       unsigned int height, unsigned int format);
 	void (*register_vblank_cb)(struct device *dev,
 				   void (*vblank_cb)(void *),
 				   void *vblank_cb_data);
@@ -159,6 +167,26 @@ static inline void mtk_ddp_comp_stop(struct mtk_ddp_comp *comp)
 {
 	if (comp->funcs && comp->funcs->stop)
 		comp->funcs->stop(comp->dev);
+}
+
+static inline void mtk_ddp_comp_pre_trigger(struct mtk_ddp_comp *comp)
+{
+	if (comp->funcs && comp->funcs->pre_trigger)
+		comp->funcs->pre_trigger(comp->dev);
+}
+
+static inline bool mtk_ddp_comp_is_busy(struct mtk_ddp_comp *comp)
+{
+	if (comp->funcs && comp->funcs->is_busy)
+		return comp->funcs->is_busy(comp->dev);
+
+	return false;
+}
+
+static inline void mtk_ddp_comp_trigger(struct mtk_ddp_comp *comp)
+{
+	if (comp->funcs && comp->funcs->trigger)
+		comp->funcs->trigger(comp->dev);
 }
 
 static inline void mtk_ddp_comp_register_vblank_cb(struct mtk_ddp_comp *comp,

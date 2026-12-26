@@ -34,4 +34,12 @@ config MTK_LVTS_THERMAL_DEBUGFS
        help
          Enable this option to debug the internals of the device driver.
 
+config MTK_PMIC_THERMAL
+	tristate "MediaTek MT6366 PMIC thermal sensor driver"
+	depends on MTK_THERMAL && IIO && NVMEM
+	help
+	  Enable this option to read the PMIC die and buck rail
+	  temperature sensors on MediaTek MT6366/MT6358 PMICs via
+	  the standard AUXADC IIO and eFuse nvmem APIs.
+
 endif

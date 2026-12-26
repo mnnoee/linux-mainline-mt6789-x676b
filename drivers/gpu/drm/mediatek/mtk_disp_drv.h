@@ -48,6 +48,8 @@ void mtk_dpi_stop(struct device *dev);
 unsigned int mtk_dpi_encoder_index(struct device *dev);
 
 void mtk_dsi_ddp_start(struct device *dev);
+void mtk_dsi_ddp_trigger(struct device *dev);
+bool mtk_dsi_ddp_is_busy(struct device *dev);
 void mtk_dsi_ddp_stop(struct device *dev);
 unsigned int mtk_dsi_encoder_index(struct device *dev);
 
@@ -81,6 +83,10 @@ void mtk_ovl_bgclr_in_off(struct device *dev);
 void mtk_ovl_bypass_shadow(struct device *dev);
 int mtk_ovl_clk_enable(struct device *dev);
 void mtk_ovl_clk_disable(struct device *dev);
+void mtk_ovl_set_scanout(struct device *dev, dma_addr_t addr,
+			 unsigned int pitch, unsigned int width,
+			 unsigned int height, unsigned int format);
+void mtk_ovl_pre_trigger(struct device *dev);
 void mtk_ovl_config(struct device *dev, unsigned int w,
 		    unsigned int h, unsigned int vrefresh,
 		    unsigned int bpc, struct cmdq_pkt *cmdq_pkt);
@@ -143,6 +149,8 @@ enum drm_mode_status mtk_ovl_adaptor_mode_valid(struct device *dev,
 void mtk_rdma_bypass_shadow(struct device *dev);
 int mtk_rdma_clk_enable(struct device *dev);
 void mtk_rdma_clk_disable(struct device *dev);
+void mtk_rdma_set_memory(struct device *dev, dma_addr_t addr,
+			 unsigned int pitch, unsigned int format);
 void mtk_rdma_config(struct device *dev, unsigned int width,
 		     unsigned int height, unsigned int vrefresh,
 		     unsigned int bpc, struct cmdq_pkt *cmdq_pkt);

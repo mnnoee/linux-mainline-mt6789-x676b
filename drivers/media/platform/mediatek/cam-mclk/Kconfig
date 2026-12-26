@@ -1,0 +1,7 @@
+config VIDEO_X676B_CAM_MCLK
+	tristate "X676B (MT6789) camera master clock"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  Enables the CAMTG timing generators and switches the CMMCLK pad
+	  mux on the Infinix X676B (MT6789).  Camera sensor drivers use
+	  x676b_cam_mclk_select() to route 24 MHz to their clock pin.

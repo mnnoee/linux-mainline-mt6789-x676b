@@ -319,6 +319,8 @@ static const struct mtk_ddp_comp_funcs ddp_dsc = {
 static const struct mtk_ddp_comp_funcs ddp_dsi = {
 	.start = mtk_dsi_ddp_start,
 	.stop = mtk_dsi_ddp_stop,
+	.trigger = mtk_dsi_ddp_trigger,
+	.is_busy = mtk_dsi_ddp_is_busy,
 	.encoder_index = mtk_dsi_encoder_index,
 };
 
@@ -348,6 +350,8 @@ static const struct mtk_ddp_comp_funcs ddp_od = {
 };
 
 static const struct mtk_ddp_comp_funcs ddp_ovl = {
+	.scanout_config = mtk_ovl_set_scanout,
+	.pre_trigger = mtk_ovl_pre_trigger,
 	.clk_enable = mtk_ovl_clk_enable,
 	.clk_disable = mtk_ovl_clk_disable,
 	.config = mtk_ovl_config,
@@ -378,6 +382,7 @@ static const struct mtk_ddp_comp_funcs ddp_postmask = {
 };
 
 static const struct mtk_ddp_comp_funcs ddp_rdma = {
+	.mem_config = mtk_rdma_set_memory,
 	.clk_enable = mtk_rdma_clk_enable,
 	.clk_disable = mtk_rdma_clk_disable,
 	.config = mtk_rdma_config,

@@ -596,4 +596,12 @@ config NVMEM_QORIQ_EFUSE
 	  This driver can also be built as a module. If so, the module
 	  will be called nvmem_qoriq_efuse.
 
+config NVMEM_MT6358_EFUSE
+	tristate "MediaTek MT6358/MT6366 PMIC eFuse support"
+	depends on MFD_MT6397 || COMPILE_TEST
+	help
+	  Say y here to expose the OTP eFuse array of the MT6358/MT6366 PMIC
+	  through the nvmem framework.  The audio codec uses the HP offset
+	  trim stored there for DC compensation.
+
 endif # NVMEM

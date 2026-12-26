@@ -31,4 +31,7 @@
 /* IOMMU related SMC call */
 #define MTK_SIP_KERNEL_IOMMU_CONTROL	MTK_SIP_SMC_CMD(0x514)
 
+/* Random number generator SMC call */
+#define MTK_SIP_KERNEL_GET_RND		MTK_SIP_SMC_CMD(0x26A)
+
 #endif

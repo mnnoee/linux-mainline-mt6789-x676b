@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_MEDIATEK_MT6789_VCU
+	tristate "MediaTek MT6789 VCU/VDEC kernel driver"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	depends on COMMON_CLK
+	depends on IOMMU_API
+	help
+	  Kernelspace driver for the MediaTek MT6789 VDEC/VCU block
+	  (Route B): /dev/mtk-vcu, vendor /dev/vcu compatibility,
+	  power/clock/IRQ/IOMMU management and the kernel API used by
+	  the V4L2 M2M frontend.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk_vcu.
+
+config VIDEO_MEDIATEK_MT6789_VCU_V4L2
+	tristate "MediaTek MT6789 VCU/VDEC V4L2 M2M frontend"
+	depends on VIDEO_DEV
+	depends on VIDEOBUF2_V4L2
+	depends on VIDEOBUF2_DMA_SG
+	depends on V4L2_MEM2MEM_DEV
+	depends on VIDEO_MEDIATEK_MT6789_VCU
+	depends on VIDEO_MEDIATEK_MT6789_VCU_MPEG2
+	depends on VIDEO_MEDIATEK_MT6789_VCU_MPEG4
+	depends on VIDEO_MEDIATEK_MT6789_VCU_H264
+	depends on VIDEO_MEDIATEK_MT6789_VCU_HEVC
+	depends on VIDEO_MEDIATEK_MT6789_VCU_VP8
+	depends on VIDEO_MEDIATEK_MT6789_VCU_VP9
+	help
+	  V4L2 memory-to-memory frontend for the MT6789 VDEC, exposing
+	  /dev/video0 (compressed bitstream output) and /dev/video1
+	  (NV12 capture).  The hardware session is driven by the vendor
+	  v3avpud daemon through mtk_vcu.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk_vcu_v4l2.
+
+config VIDEO_MEDIATEK_MT6789_VCU_MPEG2
+	tristate "MediaTek MT6789 direct in-kernel MPEG-2 decoder"
+	depends on VIDEO_MEDIATEK_MT6789_VCU
+	help
+	  Standalone kernel MPEG-2 decoder for the MT6789 VDEC.  Parses
+	  the MPEG-2 sequence/picture headers in the kernel, drives the
+	  VDEC registers through mtk_vcu and keeps the M21S DPB ring
+	  itself, exposing /dev/mpeg2_direct for I/P pictures without
+	  v3avpud or the vendor userspace libraries.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk_vcu_mpeg2.
+
+config VIDEO_MEDIATEK_MT6789_VCU_MPEG4
+	tristate "MediaTek MT6789 direct in-kernel MPEG-4 Part 2 decoder"
+	depends on VIDEO_MEDIATEK_MT6789_VCU
+	help
+	  Direct in-kernel MPEG-4 Part 2 Simple Profile decoder backend
+	  for the MT6789 VDEC (I/P VOPs, 4:2:0).
+
+
+config VIDEO_MEDIATEK_MT6789_VCU_VENC
+	tristate "MediaTek MT6789 VENC (H.264/HEVC encoder) bring-up"
+	depends on VIDEO_MEDIATEK_MT6789_VCU
+	help
+	  Minimal MT6789 VENC platform driver: power/clocks/IOMMU and
+	  register-window bring-up for the hardware encoder.
+
+config VIDEO_MEDIATEK_MT6789_VCU_VENC_H264
+	tristate "MediaTek MT6789 direct in-kernel H.264 encoder"
+	depends on VIDEO_MEDIATEK_MT6789_VCU_VENC
+	help
+	  Direct in-kernel H.264 encoder backend for the MT6789 VENC
+	  (programs VENC_SYS registers directly without v3avpud).
+
+config VIDEO_MEDIATEK_MT6789_VCU_VENC_HEVC
+	tristate "MediaTek MT6789 direct in-kernel HEVC encoder"
+	depends on VIDEO_MEDIATEK_MT6789_VCU_VENC
+	help
+	  Direct in-kernel HEVC encoder backend for the MT6789 VENC
+	  (programs VENC_SYS registers directly without v3avpud).
+
+config VIDEO_MEDIATEK_MT6789_VCU_VENC_V4L2
+	tristate "MediaTek MT6789 VENC V4L2 M2M H.264/HEVC encoder frontend"
+	depends on VIDEO_DEV
+	depends on VIDEOBUF2_V4L2
+	depends on VIDEOBUF2_DMA_SG
+	depends on VIDEO_MEDIATEK_MT6789_VCU_VENC
+	depends on VIDEO_MEDIATEK_MT6789_VCU_VENC_H264
+	depends on VIDEO_MEDIATEK_MT6789_VCU_VENC_HEVC
+	help
+	  V4L2 memory-to-memory H.264/HEVC encoder frontend for the MT6789
+	  VENC, using the direct in-kernel backends (no v3avpud).
+
+config VIDEO_MEDIATEK_MT6789_VCU_H264
+	tristate "MediaTek MT6789 direct in-kernel H.264 decoder"
+	depends on VIDEO_MEDIATEK_MT6789_VCU
+	help
+	  Direct in-kernel H.264 decoder backend for the MT6789 VDEC
+	  (H.264 SPS/PPS, DPB, reference lists, DecStart register setup).
+
+config VIDEO_MEDIATEK_MT6789_VCU_HEVC
+	tristate "MediaTek MT6789 direct in-kernel HEVC decoder"
+	depends on VIDEO_MEDIATEK_MT6789_VCU
+	help
+	  Direct in-kernel HEVC Main/Main10 decoder backend for the MT6789
+	  VDEC (HEVC SPS/PPS, hardware slice-header parse, DPB, reference
+	  lists, DecStart register setup).
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk_vcu_hevc.
+
+config VIDEO_MEDIATEK_MT6789_VCU_VP8
+	tristate "MediaTek MT6789 direct in-kernel VP8 decoder"
+	depends on VIDEO_MEDIATEK_MT6789_VCU
+	help
+	  Direct in-kernel VP8 decoder backend for the MT6789 VDEC
+	  (frame header parser, reference frame management, probability
+	  tables, internal SRAM save/restore, DecStart register setup).
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk_vcu_vp8.
+
+config VIDEO_MEDIATEK_MT6789_VCU_VP9
+	tristate "MediaTek MT6789 direct in-kernel VP9 decoder"
+	depends on VIDEO_MEDIATEK_MT6789_VCU
+	depends on V4L2_VP9
+	help
+	  Direct in-kernel VP9 decoder backend for the MT6789 VDEC
+	  (uncompressed header parser, probability table portals,
+	  counts/adaptation via v4l2-vp9 helpers, reference frame map).
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk_vcu_vp9.

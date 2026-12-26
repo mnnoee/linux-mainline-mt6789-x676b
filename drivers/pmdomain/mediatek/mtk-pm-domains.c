@@ -26,6 +26,7 @@
 #include "mt8173-pm-domains.h"
 #include "mt8183-pm-domains.h"
 #include "mt8186-pm-domains.h"
+#include "mt6789-pm-domains.h"
 #include "mt8188-pm-domains.h"
 #include "mt8189-pm-domains.h"
 #include "mt8192-pm-domains.h"
@@ -1002,10 +1003,13 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_ACTIVE_WAKEUP))
 		pd->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 
-	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF))
-		pm_genpd_init(&pd->genpd, NULL, true);
-	else
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF)) {
+		bool on = scpsys_domain_is_on(pd);
+
+		pm_genpd_init(&pd->genpd, NULL, !on);
+	} else {
 		pm_genpd_init(&pd->genpd, NULL, false);
+	}
 
 	domains_idx[(*num_domains)++] = (u8) id;
 	scpsys->domains[id] = &pd->genpd;
@@ -1308,6 +1312,10 @@ static const struct of_device_id scpsys_of_match[] = {
 	{
 		.compatible = "mediatek,mt8183-power-controller",
 		.data = &mt8183_scpsys_data,
+	},
+	{
+		.compatible = "mediatek,mt6789-power-controller",
+		.data = &mt6789_scpsys_data,
 	},
 	{
 		.compatible = "mediatek,mt8186-power-controller",

@@ -32,6 +32,25 @@
 #include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
 
+/*
+ * Link rate override for command-mode panels whose rate does not follow from
+ * the mode clock (the vendor runs this panel at 1120 Mbit/s per lane).  Same
+ * meaning as the "mediatek,data-rate-mbps" device tree property, but usable
+ * without rebuilding the DTB.
+ */
+static bool cmd_vendor_trigger = true;
+module_param(cmd_vendor_trigger, bool, 0644);
+MODULE_PARM_DESC(cmd_vendor_trigger, "Use the vendor engine-reset-per-frame trigger sequence (default for direct-link)");
+
+static bool cmd_vendor_trigger_norst;
+module_param(cmd_vendor_trigger_norst, bool, 0644);
+MODULE_PARM_DESC(cmd_vendor_trigger_norst, "Vendor trigger sequence WITHOUT engine reset");
+
+static unsigned int dsi_data_rate_mbps;
+module_param(dsi_data_rate_mbps, uint, 0644);
+MODULE_PARM_DESC(dsi_data_rate_mbps, "Override the DSI link rate in Mbit/s per lane");
+
+
 #define DSI_START		0x00
 
 #define DSI_INTEN		0x08
@@ -94,6 +113,15 @@
 #define DSI_CMDQ_SIZE		0x60
 #define CMDQ_SIZE			0x3f
 #define CMDQ_SIZE_SEL		BIT(15)
+
+/*
+ * Vendor frame-trigger control: bit 16 is set together with every
+ * command-mode frame on MT6789 and cleared again when frame trigger mode
+ * is left.  The register has no mainline name yet, keep it local.
+ */
+#define DSI_FRAME_TRIG		0x6c
+#define FRAME_TRIG_EN		BIT(16)
+#define CON_CTRL_TE_MODE	BIT(24)
 
 #define DSI_HSTX_CKL_WC		0x64
 #define HSTX_CKL_WC			GENMASK(15, 2)
@@ -198,6 +226,10 @@ struct mtk_dsi_driver_data {
 	bool has_size_ctl;
 	bool cmdq_long_packet_ctl;
 	bool support_per_frame_lp;
+	bool poll_cmd_done;
+	bool ext_te;
+	bool no_vm_cmd;
+	bool psctrl_cm_extra;
 };
 
 struct mtk_dsi {
@@ -216,6 +248,7 @@ struct mtk_dsi {
 	struct clk *hs_clk;
 
 	u32 data_rate;
+	u32 data_rate_mbps;
 
 	unsigned long mode_flags;
 	enum mipi_dsi_pixel_format format;
@@ -293,6 +326,8 @@ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
 	writel(timcon2, dsi->regs + DSI_PHY_TIMECON2);
 	writel(timcon3, dsi->regs + DSI_PHY_TIMECON3);
 }
+
+static void mtk_dsi_lane_ready(struct mtk_dsi *dsi);
 
 static void mtk_dsi_enable(struct mtk_dsi *dsi)
 {
@@ -393,6 +428,10 @@ static void mtk_dsi_rxtx_control(struct mtk_dsi *dsi)
 
 	if (dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET)
 		regval |= DIS_EOT;
+
+	/* MT6789 command mode: frames are driven by the panel TE signal. */
+	if (dsi->driver_data->ext_te)
+		regval |= EXT_TE_EN;
 
 	writel(regval, dsi->regs + DSI_TXRX_CTRL);
 }
@@ -710,8 +749,18 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	}
 	bit_per_pixel = ret;
 
-	dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
-					  dsi->lanes);
+	/*
+	 * The vendor runs this panel at 1120 Mbit/s per lane, which does not
+	 * follow from the mode clock: command-mode panels are not streamed at
+	 * the pixel clock, the RDMA feeds the DSI as fast as the link allows.
+	 * Allow the device tree to state the rate explicitly, otherwise derive
+	 * it from the mode as before.
+	 */
+	if (dsi->data_rate_mbps)
+		dsi->data_rate = dsi->data_rate_mbps * 1000000ULL;
+	else
+		dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
+						  dsi->lanes);
 
 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
 	if (ret < 0) {
@@ -743,9 +792,25 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	mtk_dsi_phy_timconfig(dsi);
 
 	mtk_dsi_ps_control(dsi, true);
-	mtk_dsi_set_vm_cmd(dsi);
+	if (!dsi->driver_data->no_vm_cmd)
+		mtk_dsi_set_vm_cmd(dsi);
 	mtk_dsi_config_vdo_timing(dsi);
+
+	/* Apply after vdo timing, it rewrites PSCTRL for video mode. */
+	if (dsi->driver_data->psctrl_cm_extra) {
+		u32 ps = readl(dsi->regs + DSI_PSCTRL);
+
+		writel((ps & 0xffff) | 0x2c030000, dsi->regs + DSI_PSCTRL);
+	}
+
 	mtk_dsi_set_interrupt_enable(dsi);
+
+	/*
+	 * Panels send their init sequence from drm_panel_prepare(), which runs
+	 * between the DSI pre_enable (poweron) and enable (start). The lanes
+	 * must already be up at that point or the DCS transfers never finish.
+	 */
+	mtk_dsi_lane_ready(dsi);
 
 	return 0;
 err_disable_engine_clk:
@@ -920,6 +985,79 @@ void mtk_dsi_ddp_stop(struct device *dev)
 	mtk_dsi_poweroff(dsi);
 }
 
+bool mtk_dsi_ddp_is_busy(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+
+	if (cmd_vendor_trigger || cmd_vendor_trigger_norst)
+		return false;
+
+	return !!(readl(dsi->regs + DSI_INTSTA) & DSI_BUSY);
+}
+
+void mtk_dsi_ddp_trigger(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+	u32 start;
+
+	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO)
+		return;
+
+	if (!cmd_vendor_trigger && (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY))
+		return;
+
+	if (cmd_vendor_trigger) {
+		u32 ctrl = readl(dsi->regs + DSI_CON_CTRL);
+		u32 trig = readl(dsi->regs + DSI_FRAME_TRIG);
+
+		writel(ctrl & ~CON_CTRL_TE_MODE, dsi->regs + DSI_CON_CTRL);
+		writel(trig | FRAME_TRIG_EN, dsi->regs + DSI_FRAME_TRIG);
+
+		writel(0x2c3909, dsi->regs + dsi->driver_data->reg_cmdq_off);
+		writel(1, dsi->regs + DSI_CMDQ_SIZE);
+		writel(1 | CMDQ_SIZE_SEL, dsi->regs + DSI_CMDQ_SIZE);
+
+		mtk_dsi_mask(dsi, DSI_CON_CTRL, DSI_RESET, DSI_RESET);
+		udelay(10);
+		mtk_dsi_mask(dsi, DSI_CON_CTRL, DSI_RESET, 0);
+
+		writel(0, dsi->regs + DSI_START);
+		udelay(10);
+		writel(1, dsi->regs + DSI_START);
+		return;
+	}
+
+	if (cmd_vendor_trigger_norst) {
+		u32 ctrl = readl(dsi->regs + DSI_CON_CTRL);
+		u32 trig = readl(dsi->regs + DSI_FRAME_TRIG);
+
+		writel(ctrl & ~CON_CTRL_TE_MODE, dsi->regs + DSI_CON_CTRL);
+		writel(trig | FRAME_TRIG_EN, dsi->regs + DSI_FRAME_TRIG);
+
+		writel(0x2c3909, dsi->regs + dsi->driver_data->reg_cmdq_off);
+		writel(1, dsi->regs + DSI_CMDQ_SIZE);
+		writel(1 | CMDQ_SIZE_SEL, dsi->regs + DSI_CMDQ_SIZE);
+
+		writel(0, dsi->regs + DSI_START);
+		udelay(10);
+		writel(1, dsi->regs + DSI_START);
+		return;
+	}
+
+	writel(0x2c3909, dsi->regs + dsi->driver_data->reg_cmdq_off);
+	writel(0x8001, dsi->regs + DSI_CMDQ_SIZE);
+
+	if (dsi->driver_data->ext_te) {
+		if (!(readl(dsi->regs + DSI_START) & BIT(0)))
+			writel(1, dsi->regs + DSI_START);
+		return;
+	}
+
+	start = readl(dsi->regs + DSI_START);
+	writel(start & ~1, dsi->regs + DSI_START);
+	writel(start | 1, dsi->regs + DSI_START);
+}
+
 static const struct drm_encoder_funcs mtk_dsi_encoder_funcs = {
 	.destroy = drm_encoder_cleanup,
 };
@@ -1005,6 +1143,13 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 	dsi->lanes = device->lanes;
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;
+	if (dsi_data_rate_mbps)
+		dsi->data_rate_mbps = dsi_data_rate_mbps;
+	if (!dsi->data_rate_mbps &&
+	    !of_property_read_u32(dev->of_node, "mediatek,data-rate-mbps",
+				  &dsi->data_rate_mbps))
+		dev_info(dev, "DSI link rate %u Mbit/s (from DT)\n",
+			 dsi->data_rate_mbps);
 	dsi->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
 	if (IS_ERR(dsi->next_bridge)) {
 		ret = PTR_ERR(dsi->next_bridge);
@@ -1121,10 +1266,23 @@ static void mtk_dsi_cmdq(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg)
 static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 				     const struct mipi_dsi_msg *msg, u8 flag)
 {
+	u32 val;
+
 	mtk_dsi_wait_for_idle(dsi);
 	mtk_dsi_irq_data_clear(dsi, flag);
 	mtk_dsi_cmdq(dsi, msg);
 	mtk_dsi_start(dsi);
+
+	/*
+	 * MT6789 does not raise CMD_DONE for command mode transfers; the
+	 * only reliable completion signal is DSI_BUSY dropping in INTSTA.
+	 */
+	if (dsi->driver_data->poll_cmd_done) {
+		if (readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+				       !(val & DSI_BUSY), 10, 2000000))
+			return -ETIME;
+		return 0;
+	}
 
 	if (!mtk_dsi_wait_for_irq_done(dsi, flag, 2000))
 		return -ETIME;
@@ -1282,6 +1440,18 @@ static void mtk_dsi_remove(struct platform_device *pdev)
 	mipi_dsi_host_unregister(&dsi->host);
 }
 
+static const struct mtk_dsi_driver_data mt6789_dsi_driver_data = {
+	.reg_cmdq_off = 0xd00,
+	.reg_vm_cmd_off = 0x200,
+	.has_shadow_ctl = false,
+	.has_size_ctl = true,
+	.support_per_frame_lp = true,
+	.cmdq_long_packet_ctl = true,
+	.poll_cmd_done = true,
+	.no_vm_cmd = true,
+	.psctrl_cm_extra = true,
+};
+
 static const struct mtk_dsi_driver_data mt8173_dsi_driver_data = {
 	.reg_cmdq_off = 0x200,
 	.reg_vm_cmd_off = 0x130,
@@ -1322,6 +1492,7 @@ static const struct mtk_dsi_driver_data mt8188_dsi_driver_data = {
 
 static const struct of_device_id mtk_dsi_of_match[] = {
 	{ .compatible = "mediatek,mt2701-dsi", .data = &mt2701_dsi_driver_data },
+	{ .compatible = "mediatek,mt6789-dsi", .data = &mt6789_dsi_driver_data },
 	{ .compatible = "mediatek,mt8167-dsi", .data = &mt2701_dsi_driver_data },
 	{ .compatible = "mediatek,mt8173-dsi", .data = &mt8173_dsi_driver_data },
 	{ .compatible = "mediatek,mt8183-dsi", .data = &mt8183_dsi_driver_data },

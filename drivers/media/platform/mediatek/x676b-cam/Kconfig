@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_X676B_CAM
+	tristate "X676B (MT6789) camera capture: SENINF + CAMSV"
+	depends on VIDEO_DEV
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Receiver driver for the MediaTek MT6789 MIPI CSI-2 interface
+	  (SENINF) and the CAMSV DMA engine, as found on the Infinix Note 12
+	  Pro 4G (X676B).  It captures raw Bayer frames straight from a sensor
+	  into memory, bypassing the closed ISP6s firmware.
