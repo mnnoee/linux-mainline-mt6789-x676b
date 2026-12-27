@@ -246,6 +246,7 @@ struct mtk_dsi {
 	bool enabled;
 	bool lanes_ready;
 	int irq;
+	/* Serializes host DCS transfers against output disable and HW TE gating */
 	struct mutex cmd_lock;
 	bool cmd_te_active;
 	void (*vblank_cb)(void *data);
@@ -367,9 +368,9 @@ static void mtk_dsi_phy_timconfig_mt6789(struct mtk_dsi *dsi)
 	writel(timcon2, dsi->regs + DSI_PHY_TIMECON2);
 	writel(timcon3, dsi->regs + DSI_PHY_TIMECON3);
 
-	dev_info(dsi->host.dev,
-		 "DSI PHY timing @ %u Mbit/s: TC0=0x%08x TC1=0x%08x TC2=0x%08x TC3=0x%08x\n",
-		 rate_mhz, timcon0, timcon1, timcon2, timcon3);
+	dev_dbg(dsi->host.dev,
+		"DSI PHY timing @ %u Mbit/s: TC0=0x%08x TC1=0x%08x TC2=0x%08x TC3=0x%08x\n",
+		rate_mhz, timcon0, timcon1, timcon2, timcon3);
 }
 
 static void mtk_dsi_lane_ready(struct mtk_dsi *dsi);
@@ -1015,9 +1016,9 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 		WRITE_ONCE(dsi->cmd_te_active, true);
 		dsi->enabled = true;
 		writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
-		dev_info(dsi->host.dev,
-			 "hw_te_mode ON: CON=0x09000000 TXRX=0x%x TRIG=0 INTEN=0x%lx\n",
-			 readl(dsi->regs + DSI_TXRX_CTRL), TE_RDY_INT_FLAG);
+		dev_dbg(dsi->host.dev,
+			"command mode HW TE enabled: CON=0x09000000 TXRX=0x%08x INTEN=0x%lx\n",
+			readl(dsi->regs + DSI_TXRX_CTRL), TE_RDY_INT_FLAG);
 		return;
 	}
 
@@ -1335,10 +1336,16 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 	dsi->lanes = device->lanes;
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;
-	if (!of_property_read_u32(dev->of_node, "mediatek,data-rate-mbps",
-				  &dsi->data_rate_mbps))
-		dev_info(dev, "DSI link rate %u Mbit/s (from DT)\n",
-			 dsi->data_rate_mbps);
+	if (device->hs_rate) {
+		dsi->data_rate_mbps = DIV_ROUND_UP_ULL(device->hs_rate,
+						       HZ_PER_MHZ);
+		dev_dbg(dev, "DSI link rate %u Mbit/s (from panel hs_rate)\n",
+			dsi->data_rate_mbps);
+	} else if (!of_property_read_u32(dev->of_node, "mediatek,data-rate-mbps",
+					 &dsi->data_rate_mbps)) {
+		dev_dbg(dev, "DSI link rate %u Mbit/s (from DT)\n",
+			dsi->data_rate_mbps);
+	}
 	dsi->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
 	if (IS_ERR(dsi->next_bridge)) {
 		ret = PTR_ERR(dsi->next_bridge);

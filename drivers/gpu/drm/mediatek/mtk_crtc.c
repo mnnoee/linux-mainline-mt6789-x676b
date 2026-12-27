@@ -272,7 +272,7 @@ static void mtk_crtc_cmd_te_cb(void *data)
 	struct drm_framebuffer *fb;
 	dma_addr_t addr;
 	unsigned int pitch;
-	uint32_t fmt;
+	u32 fmt;
 	bool need_retire = false;
 	unsigned long flags;
 	int i;

@@ -257,9 +257,7 @@ void mtk_rdma_config(struct device *dev, unsigned int width,
 
 	/*
 	 * Default to direct-link (OVL -> RDMA): clear any stale memory-mode
-	 * state left by the bootloader or an earlier memory-mode session.
-	 * If cmd_memory_mode=1 is active, mtk_rdma_set_memory() will
-	 * re-enable RDMA_MODE_MEMORY before the first frame.
+	 * state left by the bootloader.
 	 */
 	mtk_ddp_write_mask(cmdq_pkt, 0, &rdma->cmdq_reg, rdma->regs,
 			   DISP_REG_RDMA_SIZE_CON_0, 0xff0000);
