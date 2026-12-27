@@ -107,6 +107,8 @@ struct x676b_fc {
 	struct notifier_block psy_nb;
 	unsigned long last_nb_jiffies;
 	bool psy_nb_registered;
+	struct thermal_cooling_device *cdev;
+	unsigned long cooling_state;
 	enum x676b_zone zone;
 	int policy_cap;
 	unsigned int policy_limit_ua;
@@ -2349,6 +2351,55 @@ static const struct file_operations x676b_qc_fops = {
 	.release = single_release,
 };
 
+#define X676B_COOLING_MAX_STATE		3
+
+static const unsigned int x676b_cooling_ua[X676B_COOLING_MAX_STATE + 1] = {
+	0,		/* state 0: no thermal throttle */
+	1500000,	/* state 1: 1.5 A */
+	1000000,	/* state 2: 1.0 A */
+	500000,		/* state 3: 0.5 A */
+};
+
+static int x676b_cooling_get_max_state(struct thermal_cooling_device *cdev,
+				       unsigned long *state)
+{
+	*state = X676B_COOLING_MAX_STATE;
+	return 0;
+}
+
+static int x676b_cooling_get_cur_state(struct thermal_cooling_device *cdev,
+				       unsigned long *state)
+{
+	struct x676b_fc *fc = cdev->devdata;
+
+	*state = READ_ONCE(fc->cooling_state);
+	return 0;
+}
+
+static int x676b_cooling_set_cur_state(struct thermal_cooling_device *cdev,
+				       unsigned long state)
+{
+	struct x676b_fc *fc = cdev->devdata;
+	unsigned int ua;
+
+	if (state > X676B_COOLING_MAX_STATE)
+		return -EINVAL;
+
+	WRITE_ONCE(fc->cooling_state, state);
+	ua = state ? x676b_cooling_ua[state] :
+	     (fc->policy_limit_ua ? fc->policy_limit_ua : X676B_SAFE_ICHG_UA);
+
+	return x676b_set_charger_prop(fc,
+				      POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+				      ua);
+}
+
+static const struct thermal_cooling_device_ops x676b_cooling_ops = {
+	.get_max_state = x676b_cooling_get_max_state,
+	.get_cur_state = x676b_cooling_get_cur_state,
+	.set_cur_state = x676b_cooling_set_cur_state,
+};
+
 static int x676b_fc_probe(struct platform_device *pdev)
 {
 	struct x676b_fc *fc;
@@ -2450,6 +2501,15 @@ static int x676b_fc_probe(struct platform_device *pdev)
 		}
 	}
 
+	fc->cdev = thermal_of_cooling_device_register(pdev->dev.of_node, 0,
+						      "charger-cooler",
+						      fc, &x676b_cooling_ops);
+	if (IS_ERR(fc->cdev)) {
+		dev_warn(&pdev->dev, "charger-cooler registration failed: %ld\n",
+			 PTR_ERR(fc->cdev));
+		fc->cdev = NULL;
+	}
+
 	dev_info(&pdev->dev,
 		 "safety gates ready (high power disabled by default)\n");
 	return 0;
@@ -2460,6 +2520,10 @@ static void x676b_fc_remove(struct platform_device *pdev)
 	struct x676b_fc *fc = platform_get_drvdata(pdev);
 
 	WRITE_ONCE(x676b_fc_instance, NULL);
+	if (fc->cdev) {
+		thermal_cooling_device_unregister(fc->cdev);
+		fc->cdev = NULL;
+	}
 	if (fc->psy_nb_registered) {
 		power_supply_unreg_notifier(&fc->psy_nb);
 		fc->psy_nb_registered = false;
