@@ -279,6 +279,8 @@ struct mtk_dsi {
 	int refcount;
 	bool enabled;
 	bool lanes_ready;
+	int irq;
+	struct mutex cmd_lock;
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
 	const struct mtk_dsi_driver_data *driver_data;
@@ -1052,14 +1054,19 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 {
 	u32 val;
 
-	if (!dsi->enabled)
+	mutex_lock(&dsi->cmd_lock);
+
+	if (!dsi->enabled) {
+		mutex_unlock(&dsi->cmd_lock);
 		return;
+	}
 
 	dsi->enabled = false;
 
 	if (dsi->driver_data->poll_cmd_done &&
 	    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO)) {
 		writel(0, dsi->regs + DSI_INTEN);
+		synchronize_irq(dsi->irq);
 		mtk_dsi_mask(dsi, DSI_FRAME_TRIG, FRAME_TRIG_EN, 0);
 
 		/* Let the in-flight frame finish while OVL/RDMA are still on */
@@ -1077,6 +1084,8 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 		WRITE_ONCE(hw_te_active, false);
 		mtk_dsi_clk_hs_mode(dsi, 1);
 	}
+
+	mutex_unlock(&dsi->cmd_lock);
 }
 
 static int mtk_dsi_bridge_attach(struct drm_bridge *bridge,
@@ -1548,6 +1557,29 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	int ret, i;
 
 	bool restore_hs = false;
+	bool pause_hw_te = false;
+	u32 val;
+
+	mutex_lock(&dsi->cmd_lock);
+
+	if (dsi->driver_data->poll_cmd_done &&
+	    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO) &&
+	    READ_ONCE(hw_te_active)) {
+		pause_hw_te = true;
+		writel(0, dsi->regs + DSI_INTEN);
+		synchronize_irq(dsi->irq);
+
+		if (readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+				       !(val & DSI_BUSY), 100, 30000)) {
+			mtk_dsi_stop(dsi);
+			mtk_dsi_reset_engine(dsi);
+		}
+
+		mtk_dsi_stop(dsi);
+		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, 0);
+		mtk_dsi_mask(dsi, DSI_CON_CTRL, CON_CTRL_TE_MODE, 0);
+		writel(0, dsi->regs + DSI_INTSTA);
+	}
 
 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
 	if (dsi_mode & MODE) {
@@ -1608,10 +1640,19 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 restore_dsi_mode:
 	if (restore_hs)
 		mtk_dsi_clk_hs_mode(dsi, 1);
+	if (pause_hw_te && dsi->enabled) {
+		mtk_dsi_mask(dsi, DSI_CON_CTRL, CON_CTRL_TE_MODE,
+			     CON_CTRL_TE_MODE);
+		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, EXT_TE_EN);
+		writel(0, dsi->regs + DSI_INTSTA);
+		writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
+	}
 	if (dsi_mode & MODE) {
 		mtk_dsi_set_mode(dsi);
 		mtk_dsi_start(dsi);
 	}
+
+	mutex_unlock(&dsi->cmd_lock);
 
 	return ret < 0 ? ret : recv_cnt;
 }
@@ -1662,6 +1703,9 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	irq_num = platform_get_irq(pdev, 0);
 	if (irq_num < 0)
 		return irq_num;
+
+	dsi->irq = irq_num;
+	mutex_init(&dsi->cmd_lock);
 
 	dsi->host.ops = &mtk_dsi_ops;
 	dsi->host.dev = dev;
