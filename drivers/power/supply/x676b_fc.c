@@ -104,6 +104,9 @@ struct x676b_fc {
 	bool cc_init, cc_stale;
 	struct delayed_work cc_work;
 	struct delayed_work policy_work;
+	struct notifier_block psy_nb;
+	unsigned long last_nb_jiffies;
+	bool psy_nb_registered;
 	enum x676b_zone zone;
 	int policy_cap;
 	unsigned int policy_limit_ua;
@@ -179,7 +182,8 @@ MODULE_PARM_DESC(fast_ichg_ua,
 #define X676B_FAST_EXIT_LOW_PCT		18
 #define X676B_TOPOFF_ENTER_PCT		80
 #define X676B_TOPOFF_EXIT_PCT		75
-#define X676B_POLICY_PERIOD_MS		12000
+#define X676B_POLICY_PERIOD_MS		45000
+#define X676B_POLICY_DEBOUNCE_MS	300
 
 /* Auto HV policy (QC2.0 9 V / PE2.0 8.5-9 V) limits. */
 #define X676B_5V_MIVR_UV		4500000
@@ -1582,6 +1586,30 @@ static void x676b_policy_work(struct work_struct *work)
 			      msecs_to_jiffies(X676B_POLICY_PERIOD_MS));
 }
 
+static int x676b_psy_notifier_cb(struct notifier_block *nb,
+				 unsigned long event, void *data)
+{
+	struct x676b_fc *fc = container_of(nb, struct x676b_fc, psy_nb);
+	struct power_supply *psy = data;
+	unsigned long last;
+
+	if (event != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc ||
+	    !psy->desc->name)
+		return NOTIFY_OK;
+	if (strncmp(psy->desc->name, "rt9471", 6) != 0)
+		return NOTIFY_OK;
+
+	last = READ_ONCE(fc->last_nb_jiffies);
+	if (last && time_before(jiffies, last +
+				msecs_to_jiffies(X676B_POLICY_DEBOUNCE_MS)))
+		return NOTIFY_OK;
+
+	WRITE_ONCE(fc->last_nb_jiffies, jiffies ?: 1);
+	WRITE_ONCE(fc->last_update_jiffies, 0);
+	mod_delayed_work(system_dfl_wq, &fc->policy_work, 0);
+	return NOTIFY_OK;
+}
+
 static int x676b_policy_show(struct seq_file *s, void *unused)
 {
 	struct x676b_fc *fc = s->private;
@@ -2415,6 +2443,9 @@ static int x676b_fc_probe(struct platform_device *pdev)
 					  x676b_policy_work);
 			schedule_delayed_work(&fc->policy_work,
 					      msecs_to_jiffies(5000));
+			fc->psy_nb.notifier_call = x676b_psy_notifier_cb;
+			if (!power_supply_reg_notifier(&fc->psy_nb))
+				fc->psy_nb_registered = true;
 			WRITE_ONCE(x676b_fc_instance, fc);
 		}
 	}
@@ -2429,6 +2460,10 @@ static void x676b_fc_remove(struct platform_device *pdev)
 	struct x676b_fc *fc = platform_get_drvdata(pdev);
 
 	WRITE_ONCE(x676b_fc_instance, NULL);
+	if (fc->psy_nb_registered) {
+		power_supply_unreg_notifier(&fc->psy_nb);
+		fc->psy_nb_registered = false;
+	}
 	cancel_delayed_work_sync(&fc->policy_work);
 	cancel_delayed_work_sync(&fc->cc_work);
 	/* Module unload must leave the charger at 5 V / safe current. */
