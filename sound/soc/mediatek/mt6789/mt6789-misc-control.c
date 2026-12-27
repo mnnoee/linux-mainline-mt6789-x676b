@@ -16,7 +16,6 @@
 #include "../common/mtk-afe-platform-driver.h"
 
 #include "mt6789-afe-common.h"
-#include "mt6789-audio-compat.h"
 
 #define SGEN_MUTE_CH1_KCONTROL_NAME "Audio_SineGen_Mute_Ch1"
 #define SGEN_MUTE_CH2_KCONTROL_NAME "Audio_SineGen_Mute_Ch2"
@@ -370,7 +369,7 @@ static int mt6789_usb_echo_ref_set(struct snd_kcontrol *kcontrol,
 
 		/* just to double confirm the buffer size is align */
 		if (dl_memif->dma_bytes !=
-		    mt6789_word_size_align(dl_memif->dma_bytes)) {
+		    ALIGN_DOWN(dl_memif->dma_bytes, 16)) {
 			dev_err(afe->dev, "%s(), buffer size not align\n",
 				__func__);
 		}

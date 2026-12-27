@@ -129,12 +129,12 @@ static unsigned int mtk_get_src_freq_mode(struct mtk_base_afe *afe, int rate)
 	default:
 		dev_warn(afe->dev, "%s(), rate %d invalid!!!\n",
 			 __func__, rate);
-		AUDIO_AEE("rate invalid");
+		pr_warn("rate invalid\n");
 		return 0;
 	}
 }
 
-const unsigned int *get_iir_coeff(unsigned int rate_in,
+static const unsigned int *get_iir_coeff(unsigned int rate_in,
 				  unsigned int rate_out,
 				  unsigned int *param_num)
 {
@@ -213,7 +213,7 @@ static int mtk_set_src_1_param(struct mtk_base_afe *afe, int id)
 							      &iir_coeff_num);
 
 		if (iir_coeff_num == 0 || !iir_coeff) {
-			AUDIO_AEE("iir coeff error");
+			pr_warn("iir coeff error\n");
 			return -EINVAL;
 		}
 
@@ -307,7 +307,7 @@ static int mtk_set_src_2_param(struct mtk_base_afe *afe, int id)
 							      &iir_coeff_num);
 
 		if (iir_coeff_num == 0 || !iir_coeff) {
-			AUDIO_AEE("iir coeff error");
+			pr_warn("iir coeff error\n");
 			return -EINVAL;
 		}
 

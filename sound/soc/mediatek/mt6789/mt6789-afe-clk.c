@@ -13,23 +13,6 @@
 #include "mt6789-afe-common.h"
 #include "mt6789-afe-clk.h"
 
-#if defined(CONFIG_FPGA_EARLY_PORTING) || defined(SKIP_SB_CLK)
-int mt6789_init_clock(struct mtk_base_afe *afe) { return 0; }
-int mt6789_afe_enable_clock(struct mtk_base_afe *afe) { return 0; }
-void mt6789_afe_disable_clock(struct mtk_base_afe *afe) {}
-int mt6789_afe_dram_request(struct device *dev) { return 0; }
-int mt6789_afe_dram_release(struct device *dev) { return 0; }
-int mt6789_apll1_enable(struct mtk_base_afe *afe) { return 0; }
-void mt6789_apll1_disable(struct mtk_base_afe *afe) {}
-int mt6789_apll2_enable(struct mtk_base_afe *afe) { return 0; }
-void mt6789_apll2_disable(struct mtk_base_afe *afe) {}
-int mt6789_get_apll_rate(struct mtk_base_afe *afe, int apll) { return 0; }
-int mt6789_get_apll_by_rate(struct mtk_base_afe *afe, int rate) { return 0; }
-int mt6789_get_apll_by_name(struct mtk_base_afe *afe, const char *name) { return 0; }
-int mt6789_mck_enable(struct mtk_base_afe *afe, int mck_id, int rate) { return 0; }
-void mt6789_mck_disable(struct mtk_base_afe *afe, int mck_id) {}
-int mt6789_set_audio_int_bus_parent(struct mtk_base_afe *afe, int clk_id) { return 0; }
-#else
 
 static DEFINE_MUTEX(mutex_request_dram);
 
@@ -332,9 +315,7 @@ int mt6789_afe_dram_request(struct device *dev)
 {
 	struct mtk_base_afe *afe = dev_get_drvdata(dev);
 	struct mt6789_afe_private *afe_priv = afe->platform_priv;
-#if !defined(SKIP_SB_SMC)
 	struct arm_smccc_res res;
-#endif
 
 	dev_info(dev, "%s(), dram_resource_counter %d\n",
 		 __func__, afe_priv->dram_resource_counter);
@@ -343,11 +324,9 @@ int mt6789_afe_dram_request(struct device *dev)
 
 	/* use arm_smccc_smc to notify SPM */
 	if (afe_priv->dram_resource_counter == 0)
-#if !defined(SKIP_SB_SMC)
 		arm_smccc_smc(MTK_SIP_AUDIO_CONTROL,
 			      MTK_AUDIO_SMC_OP_DRAM_REQUEST,
 			      0, 0, 0, 0, 0, 0, &res);
-#endif
 	afe_priv->dram_resource_counter++;
 	mutex_unlock(&mutex_request_dram);
 	return 0;
@@ -357,9 +336,7 @@ int mt6789_afe_dram_release(struct device *dev)
 {
 	struct mtk_base_afe *afe = dev_get_drvdata(dev);
 	struct mt6789_afe_private *afe_priv = afe->platform_priv;
-#if !defined(SKIP_SB_SMC)
 	struct arm_smccc_res res;
-#endif
 	dev_info(dev, "%s(), dram_resource_counter %d\n",
 		 __func__, afe_priv->dram_resource_counter);
 
@@ -368,11 +345,9 @@ int mt6789_afe_dram_release(struct device *dev)
 
 	/* use arm_smccc_smc to notify SPM */
 	if (afe_priv->dram_resource_counter == 0)
-#if !defined(SKIP_SB_SMC)
 		arm_smccc_smc(MTK_SIP_AUDIO_CONTROL,
 			      MTK_AUDIO_SMC_OP_DRAM_RELEASE,
 			      0, 0, 0, 0, 0, 0, &res);
-#endif
 	if (afe_priv->dram_resource_counter < 0) {
 		dev_warn(dev, "%s(), dram_resource_counter %d\n",
 			 __func__, afe_priv->dram_resource_counter);
@@ -770,5 +745,4 @@ int mt6789_init_clock(struct mtk_base_afe *afe)
 
 	return 0;
 }
-#endif
 

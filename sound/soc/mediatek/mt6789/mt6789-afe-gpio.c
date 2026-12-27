@@ -56,8 +56,8 @@ int mt6789_afe_gpio_init(struct mtk_base_afe *afe)
 	for (i = 0; i < ARRAY_SIZE(aud_gpios); i++) {
 		dev_info(afe->dev, "%s(), aud_gpios[%d]: %s\n", __func__, i, aud_gpios[i].name);
 		if (aud_gpios[i].name == NULL) {
-			dev_info(afe->dev, "%s(), aud_gpios[%d]: %s NULL, bypass\n",
-				 __func__, i, aud_gpios[i].name);
+			dev_info(afe->dev, "%s(), aud_gpios[%d] name is NULL, bypass\n",
+				 __func__, i);
 			continue;
 		}
 		aud_gpios[i].gpioctrl = pinctrl_lookup_state(aud_pinctrl,

@@ -71,7 +71,6 @@ struct mtk_afe_adda_priv {
 	int ul_rate;
 };
 
-#if !defined(CONFIG_FPGA_EARLY_PORTING) && !defined(SKIP_SB_CLK)
 static struct mtk_afe_adda_priv *get_adda_priv_by_name(struct mtk_base_afe *afe,
 						       const char *name)
 {
@@ -86,7 +85,6 @@ static struct mtk_afe_adda_priv *get_adda_priv_by_name(struct mtk_base_afe *afe,
 
 	return afe_priv->dai_priv[dai_id];
 }
-#endif
 
 static unsigned int adda_dl_rate_transform(struct mtk_base_afe *afe,
 					   unsigned int rate)
@@ -261,7 +259,7 @@ static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
 	struct mt6789_afe_private *afe_priv = afe->platform_priv;
 	int mtkaif_dmic = afe_priv->mtkaif_dmic;
 
-	dev_info(afe->dev, "%s(), name %s, event 0x%x, mtkaif_dmic %d\n",
+	dev_dbg(afe->dev, "%s(), name %s, event 0x%x, mtkaif_dmic %d\n",
 		 __func__, w->name, event, mtkaif_dmic);
 
 	switch (event) {
@@ -324,13 +322,13 @@ static bool is_adda_mtkaif_need_phase_delay(struct mt6789_afe_private *afe_priv)
 {
 	if (mt6789_afe_gpio_is_prepared(MT6789_AFE_GPIO_DAT_MISO0_ON) &&
 	    afe_priv->mtkaif_chosen_phase[0] < 0) {
-		AUDIO_AEE("adda mtkaif miso0 calib fail");
+		pr_warn("adda mtkaif miso0 calib fail\n");
 		return false;
 	}
 
 	if (mt6789_afe_gpio_is_prepared(MT6789_AFE_GPIO_DAT_MISO1_ON) &&
 	    afe_priv->mtkaif_chosen_phase[1] < 0) {
-		AUDIO_AEE("adda mtkaif miso1 calib fail");
+		pr_warn("adda mtkaif miso1 calib fail\n");
 		return false;
 	}
 
@@ -416,7 +414,7 @@ static int mtk_adda_dl_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
 
-	dev_info(afe->dev, "%s(), name %s, event 0x%x\n",
+	dev_dbg(afe->dev, "%s(), name %s, event 0x%x\n",
 		 __func__, w->name, event);
 
 	switch (event) {
@@ -504,7 +502,7 @@ static int mt6789_adda_dmic_set(struct snd_kcontrol *kcontrol,
 
 	dmic_on = ucontrol->value.integer.value[0];
 
-	dev_info(afe->dev, "%s(), kcontrol name %s, dmic_on %d\n",
+	dev_dbg(afe->dev, "%s(), kcontrol name %s, dmic_on %d\n",
 		 __func__, kcontrol->id.name, dmic_on);
 
 	afe_priv->mtkaif_dmic = dmic_on;
@@ -585,7 +583,7 @@ static int mtk_stf_event(struct snd_soc_dapm_widget *w,
 
 	regmap_read(afe->regmap, AFE_SIDETONE_CON1, &reg_value);
 
-	dev_info(afe->dev, "%s(), name %s, event 0x%x, ul_rate 0x%x, AFE_SIDETONE_CON1 0x%x\n",
+	dev_dbg(afe->dev, "%s(), name %s, event 0x%x, ul_rate 0x%x, AFE_SIDETONE_CON1 0x%x\n",
 		 __func__, w->name, event, ul_rate, reg_value);
 
 	switch (event) {
@@ -768,7 +766,6 @@ static const struct snd_soc_dapm_widget mtk_dai_adda_widgets[] = {
 	SND_SOC_DAPM_OUTPUT("STF_OUTPUT"),
 
 	/* clock */
-#if !defined(CONFIG_FPGA_EARLY_PORTING) && !defined(SKIP_SB_CLK)
 	SND_SOC_DAPM_CLOCK_SUPPLY("top_mux_audio_h"),
 
 	SND_SOC_DAPM_CLOCK_SUPPLY("aud_dac_clk"),
@@ -777,10 +774,8 @@ static const struct snd_soc_dapm_widget mtk_dai_adda_widgets[] = {
 
 	SND_SOC_DAPM_CLOCK_SUPPLY("aud_adc_clk"),
 	SND_SOC_DAPM_CLOCK_SUPPLY("aud_adc_hires_clk"),
-#endif
 };
 
-#if !defined(CONFIG_FPGA_EARLY_PORTING) && !defined(SKIP_SB_CLK)
 #define HIRES_THRESHOLD 48000
 static int mtk_afe_dac_hires_connect(struct snd_soc_dapm_widget *source,
 				     struct snd_soc_dapm_widget *sink)
@@ -793,7 +788,7 @@ static int mtk_afe_dac_hires_connect(struct snd_soc_dapm_widget *source,
 	adda_priv = get_adda_priv_by_name(afe, w->name);
 
 	if (!adda_priv) {
-		AUDIO_AEE("adda_priv == NULL");
+		dev_warn(afe->dev, "adda_priv == NULL\n");
 		return 0;
 	}
 
@@ -811,13 +806,12 @@ static int mtk_afe_adc_hires_connect(struct snd_soc_dapm_widget *source,
 	adda_priv = get_adda_priv_by_name(afe, w->name);
 
 	if (!adda_priv) {
-		AUDIO_AEE("adda_priv == NULL");
+		dev_warn(afe->dev, "adda_priv == NULL\n");
 		return 0;
 	}
 
 	return (adda_priv->ul_rate > HIRES_THRESHOLD) ? 1 : 0;
 }
-#endif
 
 static const struct snd_soc_dapm_route mtk_dai_adda_routes[] = {
 	/* playback */
@@ -881,7 +875,6 @@ static const struct snd_soc_dapm_route mtk_dai_adda_routes[] = {
 	{"STF_OUTPUT", NULL, "Sidetone Filter"},
 	{"ADDA Playback", NULL, "Sidetone Filter"},
 
-#if !defined(CONFIG_FPGA_EARLY_PORTING) && !defined(SKIP_SB_CLK)
 	/* clk */
 	{"ADDA Playback", NULL, "aud_dac_clk"},
 	{"ADDA Playback", NULL, "aud_dac_predis_clk"},
@@ -896,7 +889,6 @@ static const struct snd_soc_dapm_route mtk_dai_adda_routes[] = {
 
 	{"aud_dac_hires_clk", NULL, "top_mux_audio_h"},
 	{"aud_adc_hires_clk", NULL, "top_mux_audio_h"},
-#endif
 };
 
 /* dai ops */
@@ -910,14 +902,14 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 	int id = dai->id;
 	struct mtk_afe_adda_priv *adda_priv = afe_priv->dai_priv[id];
 
-	dev_info(afe->dev, "%s(), id %d, stream %d, rate %d\n",
+	dev_dbg(afe->dev, "%s(), id %d, stream %d, rate %d\n",
 		 __func__,
 		 id,
 		 substream->stream,
 		 rate);
 
 	if (!adda_priv) {
-		AUDIO_AEE("adda_priv == NULL");
+		dev_warn(afe->dev, "adda_priv == NULL\n");
 		return -EINVAL;
 	}
 

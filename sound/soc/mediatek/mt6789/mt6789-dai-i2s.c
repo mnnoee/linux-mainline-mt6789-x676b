@@ -156,7 +156,7 @@ static int mt6789_i2s_hd_get(struct snd_kcontrol *kcontrol,
 	i2s_priv = get_i2s_priv_by_name(afe, kcontrol->id.name);
 
 	if (!i2s_priv) {
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 		return -EINVAL;
 	}
 
@@ -185,7 +185,7 @@ static int mt6789_i2s_hd_set(struct snd_kcontrol *kcontrol,
 	i2s_priv = get_i2s_priv_by_name(afe, kcontrol->id.name);
 
 	if (!i2s_priv) {
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 		return -EINVAL;
 	}
 
@@ -360,7 +360,7 @@ static int mtk_i2s_en_event(struct snd_soc_dapm_widget *w,
 	i2s_priv = get_i2s_priv_by_name(afe, w->name);
 
 	if (!i2s_priv) {
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 		return -EINVAL;
 	}
 
@@ -437,7 +437,7 @@ static int mtk_mclk_en_event(struct snd_soc_dapm_widget *w,
 	i2s_priv = get_i2s_priv_by_name(afe, w->name);
 
 	if (!i2s_priv) {
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 		return -EINVAL;
 	}
 
@@ -566,7 +566,7 @@ static int mtk_afe_i2s_share_connect(struct snd_soc_dapm_widget *source,
 	i2s_priv = get_i2s_priv_by_name(afe, sink->name);
 
 	if (!i2s_priv) {
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 		return 0;
 	}
 
@@ -588,7 +588,7 @@ static int mtk_afe_i2s_hd_connect(struct snd_soc_dapm_widget *source,
 	i2s_priv = get_i2s_priv_by_name(afe, sink->name);
 
 	if (!i2s_priv) {
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 		return 0;
 	}
 
@@ -621,7 +621,7 @@ static int mtk_afe_i2s_apll_connect(struct snd_soc_dapm_widget *source,
 	i2s_priv = get_i2s_priv_by_name(afe, w->name);
 
 	if (!i2s_priv) {
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 		return 0;
 	}
 
@@ -645,7 +645,7 @@ static int mtk_afe_i2s_mclk_connect(struct snd_soc_dapm_widget *source,
 	i2s_priv = get_i2s_priv_by_name(afe, sink->name);
 
 	if (!i2s_priv) {
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 		return 0;
 	}
 
@@ -675,7 +675,7 @@ static int mtk_afe_mclk_apll_connect(struct snd_soc_dapm_widget *source,
 	i2s_priv = get_i2s_priv_by_name(afe, w->name);
 
 	if (!i2s_priv) {
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 		return 0;
 	}
 
@@ -1000,7 +1000,7 @@ static int mtk_dai_i2s_config(struct mtk_base_afe *afe,
 	if (i2s_priv)
 		i2s_priv->rate = rate;
 	else
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 
 	switch (i2s_id) {
 	case MT6789_DAI_I2S_0:
@@ -1066,12 +1066,12 @@ static int mtk_dai_i2s_set_sysclk(struct snd_soc_dai *dai,
 	int apll_rate;
 
 	if (!i2s_priv) {
-		AUDIO_AEE("i2s_priv == NULL");
+		dev_warn(afe->dev, "i2s_priv == NULL\n");
 		return -EINVAL;
 	}
 
 	if (dir != SND_SOC_CLOCK_OUT) {
-		AUDIO_AEE("dir != SND_SOC_CLOCK_OUT");
+		dev_warn(afe->dev, "dir != SND_SOC_CLOCK_OUT\n");
 		return -EINVAL;
 	}
 
@@ -1081,12 +1081,12 @@ static int mtk_dai_i2s_set_sysclk(struct snd_soc_dai *dai,
 	apll_rate = mt6789_get_apll_rate(afe, apll);
 
 	if (freq > apll_rate) {
-		AUDIO_AEE("freq > apll rate");
+		dev_warn(afe->dev, "freq > apll rate\n");
 		return -EINVAL;
 	}
 
 	if (apll_rate % freq != 0) {
-		AUDIO_AEE("APLL cannot generate freq Hz");
+		dev_warn(afe->dev, "APLL cannot generate freq Hz\n");
 		return -EINVAL;
 	}
 
@@ -1098,7 +1098,7 @@ static int mtk_dai_i2s_set_sysclk(struct snd_soc_dai *dai,
 
 		share_i2s_priv = afe_priv->dai_priv[i2s_priv->share_i2s_id];
 		if (!share_i2s_priv) {
-			AUDIO_AEE("share_i2s_priv == NULL");
+			dev_warn(afe->dev, "share_i2s_priv == NULL\n");
 			return -EINVAL;
 		}
 
@@ -1226,7 +1226,7 @@ static const struct mtk_afe_i2s_priv mt6789_i2s_priv[DAI_I2S_NUM] = {
 	},
 };
 
-int mt6789_dai_i2s_get_share(struct mtk_base_afe *afe)
+static int mt6789_dai_i2s_get_share(struct mtk_base_afe *afe)
 {
 	struct mt6789_afe_private *afe_priv = afe->platform_priv;
 	const struct device_node *of_node = afe->dev->of_node;
@@ -1246,7 +1246,7 @@ int mt6789_dai_i2s_get_share(struct mtk_base_afe *afe)
 	return 0;
 }
 
-int mt6789_dai_i2s_set_priv(struct mtk_base_afe *afe)
+static int mt6789_dai_i2s_set_priv(struct mtk_base_afe *afe)
 {
 	int i;
 	int ret;

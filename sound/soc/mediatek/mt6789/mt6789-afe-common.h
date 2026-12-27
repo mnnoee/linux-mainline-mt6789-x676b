@@ -14,18 +14,6 @@
 #include "mt6789-reg.h"
 #include "../common/mtk-base-afe.h"
 
-#if IS_ENABLED(CONFIG_MTK_AEE_FEATURE)
-#define AUDIO_AEE(message) \
-	(aee_kernel_exception_api(__FILE__, \
-				  __LINE__, \
-				  DB_OPT_FTRACE, message, \
-				  "audio assert"))
-#else
-#define AUDIO_AEE(message) WARN_ON(true)
-#endif
-
-#define SKIP_SB
-
 enum {
 	MT6789_MEMIF_DL1,
 	MT6789_MEMIF_DL12,
