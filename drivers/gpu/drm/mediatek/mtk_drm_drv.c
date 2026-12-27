@@ -14,7 +14,6 @@
 #include <linux/dma-mapping.h>
 
 #include <drm/clients/drm_client_setup.h>
-#include <linux/moduleparam.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
@@ -37,10 +36,6 @@
 #define DRIVER_DESC "Mediatek SoC DRM"
 #define DRIVER_MAJOR 1
 #define DRIVER_MINOR 0
-
-static bool fb_argb;
-module_param(fb_argb, bool, 0644);
-MODULE_PARM_DESC(fb_argb, "Ask the fbdev client for XRGB8888 instead of packed RGB888");
 
 static const struct drm_mode_config_helper_funcs mtk_drm_mode_config_helpers = {
 	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
@@ -81,10 +76,6 @@ static const unsigned int mt6789_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_RDMA0,
 	DDP_COMPONENT_DSI0,
-};
-
-static const struct mtk_drm_route mt6789_mtk_ddp_main_routes[] = {
-	{0, DDP_COMPONENT_DSI0},
 };
 
 static const unsigned int mt7623_mtk_ddp_main[] = {
@@ -277,8 +268,6 @@ static const struct mtk_mmsys_driver_data mt2712_mmsys_driver_data = {
 static const struct mtk_mmsys_driver_data mt6789_mmsys_driver_data = {
 	.main_path = mt6789_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt6789_mtk_ddp_main),
-	.conn_routes = mt6789_mtk_ddp_main_routes,
-	.num_conn_routes = ARRAY_SIZE(mt6789_mtk_ddp_main_routes),
 	.mmsys_dev_num = 1,
 };
 
@@ -625,33 +614,9 @@ static void mtk_drm_kms_deinit(struct drm_device *drm)
 
 DEFINE_DRM_GEM_FOPS(mtk_drm_fops);
 
-extern bool mtk_crtc_cmd_memory_mode(void);
-
-/*
- * MT6789: cacheable DMA GEM objects are only needed for fast CPU readback
- * in legacy cmd_memory_mode. Direct-link OVL0->RDMA0->DSI0 uses standard
- * write-combined buffers so CPU software renderers (pixman/fbdev) stay
- * coherent with non-coherent SMI/OVL scanout without per-frame dma_sync.
- */
-static struct drm_gem_object *
-mtk_drm_gem_create_object(struct drm_device *drm, size_t size)
-{
-	struct drm_gem_dma_object *obj;
-
-	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
-	if (!obj)
-		return ERR_PTR(-ENOMEM);
-
-	if (mtk_crtc_cmd_memory_mode())
-		obj->map_noncoherent = true;
-
-	return &obj->base;
-}
-
 static const struct drm_driver mtk_drm_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
 
-	.gem_create_object = mtk_drm_gem_create_object,
 	DRM_GEM_DMA_DRIVER_OPS,
 	DRM_FBDEV_DMA_DRIVER_OPS,
 
@@ -720,8 +685,7 @@ static int mtk_drm_bind(struct device *dev)
 	 * 24 bpp here lets the command-mode path hand the framebuffer to the
 	 * hardware without any software conversion.
 	 */
-	drm_client_setup(drm, drm_format_info(fb_argb ? DRM_FORMAT_XRGB8888 :
-					       DRM_FORMAT_RGB888));
+	drm_client_setup(drm, NULL);
 
 	return 0;
 
