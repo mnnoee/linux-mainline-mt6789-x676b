@@ -24,8 +24,6 @@
 #include "../../codecs/mt6358-accdet.h"
 #endif
 
-#include "../common/mtk-sp-spk-amp.h"
-
 /*
  * if need additional control for the ext spk amp that is connected
  * after Lineout Buffer / HP Buffer on the codec, put the control in
@@ -69,9 +67,6 @@ struct mt6789_mt6366_priv {
 	unsigned int rcv_amp_pulses;
 };
 
-/* One card instance per platform; the DAPM event needs the amp GPIO. */
-static struct mt6789_mt6366_priv *mt6789_priv;
-
 static const char *const mt6789_rcv_amp_mode_str[] = {
 	"Receiver", "Speech", "Dual Speech", "Music"
 };
@@ -84,7 +79,8 @@ static const struct soc_enum mt6789_rcv_amp_mode_enum =
 static int mt6789_rcv_amp_mode_get(struct snd_kcontrol *kcontrol,
 				   struct snd_ctl_elem_value *ucontrol)
 {
-	struct mt6789_mt6366_priv *priv = mt6789_priv;
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct mt6789_mt6366_priv *priv = snd_soc_card_get_drvdata(card);
 	unsigned int pulses = priv ? priv->rcv_amp_pulses : 1;
 	int i;
 
@@ -101,7 +97,8 @@ static int mt6789_rcv_amp_mode_get(struct snd_kcontrol *kcontrol,
 static int mt6789_rcv_amp_mode_put(struct snd_kcontrol *kcontrol,
 				   struct snd_ctl_elem_value *ucontrol)
 {
-	struct mt6789_mt6366_priv *priv = mt6789_priv;
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct mt6789_mt6366_priv *priv = snd_soc_card_get_drvdata(card);
 	unsigned int idx = ucontrol->value.enumerated.item[0];
 
 	if (!priv || idx >= ARRAY_SIZE(mt6789_rcv_amp_pulses))
@@ -141,7 +138,8 @@ static int mt6789_amp_gpio_event(struct gpio_desc *gpio, unsigned int pulses,
 static int mt6789_spk_amp_event(struct snd_soc_dapm_widget *w,
 				struct snd_kcontrol *kcontrol, int event)
 {
-	struct mt6789_mt6366_priv *priv = mt6789_priv;
+	struct snd_soc_card *card = snd_soc_dapm_to_card(w->dapm);
+	struct mt6789_mt6366_priv *priv = snd_soc_card_get_drvdata(card);
 	int ret;
 
 	ret = mt6789_amp_gpio_event(priv ? priv->ext_amp_gpio : NULL, 6, event);
@@ -153,7 +151,8 @@ static int mt6789_spk_amp_event(struct snd_soc_dapm_widget *w,
 static int mt6789_rcv_amp_event(struct snd_soc_dapm_widget *w,
 				struct snd_kcontrol *kcontrol, int event)
 {
-	struct mt6789_mt6366_priv *priv = mt6789_priv;
+	struct snd_soc_card *card = snd_soc_dapm_to_card(w->dapm);
+	struct mt6789_mt6366_priv *priv = snd_soc_card_get_drvdata(card);
 	int ret;
 
 	ret = mt6789_amp_gpio_event(priv ? priv->ext_amp_gpio : NULL,
@@ -163,58 +162,6 @@ static int mt6789_rcv_amp_event(struct snd_soc_dapm_widget *w,
 	return mt6789_amp_gpio_event(priv ? priv->dual_amp_gpio : NULL,
 				     priv ? priv->rcv_amp_pulses : 1, event);
 }
-
-
-static const char *const mt6789_spk_type_str[] = {MTK_SPK_NOT_SMARTPA_STR,
-						  MTK_SPK_RICHTEK_RT5509_STR,
-						  MTK_SPK_MEDIATEK_MT6660_STR,
-						  MTK_SPK_RICHTEK_RT5512_STR,
-						  MTK_SPK_GOODIX_TFA98XX_STR};
-static const char *const
-	mt6789_spk_i2s_type_str[] = {MTK_SPK_I2S_0_STR,
-				     MTK_SPK_I2S_1_STR,
-				     MTK_SPK_I2S_2_STR,
-				     MTK_SPK_I2S_3_STR,
-				     MTK_SPK_I2S_5_STR,
-					 };
-
-static const struct soc_enum mt6789_spk_type_enum[] = {
-	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6789_spk_type_str),
-			    mt6789_spk_type_str),
-	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6789_spk_i2s_type_str),
-			    mt6789_spk_i2s_type_str),
-};
-
-static int mt6789_spk_type_get(struct snd_kcontrol *kcontrol,
-			       struct snd_ctl_elem_value *ucontrol)
-{
-	int idx = mtk_spk_get_type();
-
-	pr_debug("%s() = %d\n", __func__, idx);
-	ucontrol->value.integer.value[0] = idx;
-	return 0;
-}
-
-static int mt6789_spk_i2s_out_type_get(struct snd_kcontrol *kcontrol,
-				       struct snd_ctl_elem_value *ucontrol)
-{
-	int idx = mtk_spk_get_i2s_out_type();
-
-	pr_debug("%s() = %d\n", __func__, idx);
-	ucontrol->value.integer.value[0] = idx;
-	return 0;
-}
-
-static int mt6789_spk_i2s_in_type_get(struct snd_kcontrol *kcontrol,
-				      struct snd_ctl_elem_value *ucontrol)
-{
-	int idx = mtk_spk_get_i2s_in_type();
-
-	pr_debug("%s() = %d\n", __func__, idx);
-	ucontrol->value.integer.value[0] = idx;
-	return 0;
-}
-
 
 static int mt6789_mt6366_i2s_hw_params(struct snd_pcm_substream *substream,
 					struct snd_pcm_hw_params *params)
@@ -246,159 +193,11 @@ static const struct snd_kcontrol_new mt6789_mt6366_controls[] = {
 	SOC_DAPM_PIN_SWITCH(EXT_RCV_AMP_W_NAME),
 	SOC_ENUM_EXT("Ext_Earpiece_Amp Mode", mt6789_rcv_amp_mode_enum,
 		     mt6789_rcv_amp_mode_get, mt6789_rcv_amp_mode_put),
-	SOC_ENUM_EXT("MTK_SPK_TYPE_GET", mt6789_spk_type_enum[0],
-		     mt6789_spk_type_get, NULL),
-	SOC_ENUM_EXT("MTK_SPK_I2S_OUT_TYPE_GET", mt6789_spk_type_enum[1],
-		     mt6789_spk_i2s_out_type_get, NULL),
-	SOC_ENUM_EXT("MTK_SPK_I2S_IN_TYPE_GET", mt6789_spk_type_enum[1],
-		     mt6789_spk_i2s_in_type_get, NULL),
 };
 
 static const struct snd_soc_ops mt6789_mt6366_i2s_ops = {
 	.hw_params = mt6789_mt6366_i2s_hw_params,
 };
-
-static int mt6789_mt6366_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
-{
-#if !defined(CONFIG_FPGA_EARLY_PORTING) && !defined(SKIP_SB)
-	struct snd_soc_component *component =
-		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
-	struct mt6789_afe_private *afe_priv = afe->platform_priv;
-	struct snd_soc_component *codec_component =
-		snd_soc_rtd_to_codec(rtd, 0)->component;
-	int phase;
-	unsigned int monitor = 0;
-	int test_done_1, test_done_2;
-	int miso0_need_calib, miso1_need_calib;
-	int cycle_1, cycle_2;
-	int prev_cycle_1, prev_cycle_2;
-	int counter;
-	int mtkaif_calib_ok;
-
-	dev_info(afe->dev, "%s(), start\n", __func__);
-
-	pm_runtime_get_sync(afe->dev);
-
-	miso0_need_calib = mt6789_afe_gpio_is_prepared(MT6789_AFE_GPIO_DAT_MISO0_ON);
-	miso1_need_calib = mt6789_afe_gpio_is_prepared(MT6789_AFE_GPIO_DAT_MISO1_ON);
-
-	mt6789_afe_gpio_request(afe, true, MT6789_DAI_ADDA, 1);
-	mt6789_afe_gpio_request(afe, true, MT6789_DAI_ADDA, 0);
-
-	mt6358_mtkaif_calibration_enable(codec_component);
-
-	/* set clock protocol 2 */
-	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x38);
-	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x39);
-
-	/* set test type to synchronizer pulse */
-	regmap_update_bits(afe_priv->topckgen,
-			   CKSYS_AUD_TOP_CFG, 0xffff, 0x4);
-
-	mtkaif_calib_ok = true;
-	afe_priv->mtkaif_calibration_num_phase = 42;	/* mt6358: 0 ~ 42 */
-	afe_priv->mtkaif_chosen_phase[0] = -1;
-	afe_priv->mtkaif_chosen_phase[1] = -1;
-
-	for (phase = 0;
-	     phase <= afe_priv->mtkaif_calibration_num_phase &&
-	     mtkaif_calib_ok;
-	     phase++) {
-		mt6358_set_mtkaif_calibration_phase(codec_component,
-						    phase, phase);
-
-		regmap_update_bits(afe_priv->topckgen,
-				   CKSYS_AUD_TOP_CFG, 0x1, 0x1);
-
-		test_done_1 = miso0_need_calib ? 0 : -1;
-		test_done_2 = miso1_need_calib ? 0 : -1;
-		cycle_1 = -1;
-		cycle_2 = -1;
-		counter = 0;
-		while (test_done_1 == 0 || test_done_2 == 0) {
-			regmap_read(afe_priv->topckgen,
-				    CKSYS_AUD_TOP_MON, &monitor);
-
-			/* get test status */
-			if (test_done_1 == 0)
-				test_done_1 = (monitor >> 28) & 0x1;
-			if (test_done_2 == 0)
-				test_done_2 = (monitor >> 29) & 0x1;
-
-			/* get delay cycle */
-			if (test_done_1 == 1)
-				cycle_1 = monitor & 0xf;
-			if (test_done_2 == 1)
-				cycle_2 = (monitor >> 4) & 0xf;
-
-			/* handle if never test done */
-			if (++counter > 10000) {
-				dev_err(afe->dev, "%s(), test fail, cycle_1 %d, cycle_2 %d, monitor 0x%x\n",
-					__func__,
-					cycle_1, cycle_2, monitor);
-				mtkaif_calib_ok = false;
-				break;
-			}
-		}
-
-		if (phase == 0) {
-			prev_cycle_1 = cycle_1;
-			prev_cycle_2 = cycle_2;
-		}
-
-		if (miso0_need_calib &&
-		    cycle_1 != prev_cycle_1 &&
-		    afe_priv->mtkaif_chosen_phase[0] < 0) {
-			afe_priv->mtkaif_chosen_phase[0] = phase - 1;
-			afe_priv->mtkaif_phase_cycle[0] = prev_cycle_1;
-		}
-
-		if (miso1_need_calib &&
-		    cycle_2 != prev_cycle_2 &&
-		    afe_priv->mtkaif_chosen_phase[1] < 0) {
-			afe_priv->mtkaif_chosen_phase[1] = phase - 1;
-			afe_priv->mtkaif_phase_cycle[1] = prev_cycle_2;
-		}
-
-		regmap_update_bits(afe_priv->topckgen,
-				   CKSYS_AUD_TOP_CFG, 0x1, 0x0);
-	}
-
-	mt6358_set_mtkaif_calibration_phase(codec_component,
-		(afe_priv->mtkaif_chosen_phase[0] < 0) ?
-		0 : afe_priv->mtkaif_chosen_phase[0],
-		(afe_priv->mtkaif_chosen_phase[1] < 0) ?
-		0 : afe_priv->mtkaif_chosen_phase[1]);
-
-	/* disable rx fifo */
-	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x38);
-
-	mt6358_mtkaif_calibration_disable(codec_component);
-
-	mt6789_afe_gpio_request(afe, false, MT6789_DAI_ADDA, 1);
-	mt6789_afe_gpio_request(afe, false, MT6789_DAI_ADDA, 0);
-
-	/* disable syncword if miso pin not prepared */
-	if (!miso0_need_calib)
-		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_SYNCWORD_CFG,
-				   RG_ADDA_MTKAIF_RX_SYNC_WORD1_DISABLE_MASK_SFT,
-				   0x1 << RG_ADDA_MTKAIF_RX_SYNC_WORD1_DISABLE_SFT);
-	if (!miso1_need_calib)
-		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_SYNCWORD_CFG,
-				   RG_ADDA_MTKAIF_RX_SYNC_WORD2_DISABLE_MASK_SFT,
-				   0x1 << RG_ADDA_MTKAIF_RX_SYNC_WORD2_DISABLE_SFT);
-
-	pm_runtime_put(afe->dev);
-
-	dev_info(afe->dev, "%s(), mtkaif_chosen_phase[0/1]:%d/%d, miso_need_calib[%d/%d]\n",
-		 __func__,
-		 afe_priv->mtkaif_chosen_phase[0],
-		 afe_priv->mtkaif_chosen_phase[1],
-		 miso0_need_calib, miso1_need_calib);
-#endif
-	return 0;
-}
 
 static int mt6789_mt6366_init(struct snd_soc_pcm_runtime *rtd)
 {
@@ -419,10 +218,6 @@ static int mt6789_mt6366_init(struct snd_soc_pcm_runtime *rtd)
 	mt6358_set_mtkaif_protocol(codec_component,
 				   MT6358_MTKAIF_PROTOCOL_1);
 	afe_priv->mtkaif_protocol = MT6358_MTKAIF_PROTOCOL_1;
-
-	/* mtkaif calibration */
-	if (afe_priv->mtkaif_protocol == MT6358_MTKAIF_PROTOCOL_2_CLK_P2)
-		mt6789_mt6366_mtkaif_calibration(rtd);
 
 	/* disable ext amp connections */
 	snd_soc_dapm_disable_pin(dapm, EXT_SPK_AMP_W_NAME);
@@ -445,63 +240,6 @@ static int mt6789_i2s_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	params_set_format(params, SNDRV_PCM_FORMAT_S32_LE);
 	return 0;
 }
-
-#if IS_ENABLED(CONFIG_MTK_VOW_SUPPORT) && !defined(CONFIG_FPGA_EARLY_PORTING)
-#if !defined(SKIP_SB_VOW)
-static const struct snd_pcm_hardware mt6789_mt6366_vow_hardware = {
-	.info = (SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_INTERLEAVED |
-		 SNDRV_PCM_INFO_MMAP_VALID),
-	.period_bytes_min = 256,
-	.period_bytes_max = 2 * 1024,
-	.periods_min = 2,
-	.periods_max = 4,
-	.buffer_bytes_max = 2 * 2 * 1024,
-};
-
-static int mt6789_mt6366_vow_startup(struct snd_pcm_substream *substream)
-{
-	struct snd_soc_pcm_runtime *rtd = substream->private_data;
-	struct snd_soc_component *component =
-			snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
-	int i;
-
-	dev_info(afe->dev, "%s(), start\n", __func__);
-	snd_soc_set_runtime_hwparams(substream, &mt6789_mt6366_vow_hardware);
-
-	mt6789_afe_gpio_request(afe, true, MT6789_DAI_VOW, 0);
-
-	/* ASoC will call pm_runtime_get, but vow don't need */
-	for_each_rtd_components(rtd, i, component) {
-		pm_runtime_put_autosuspend(component->dev);
-	}
-
-	return 0;
-}
-
-static void mt6789_mt6366_vow_shutdown(struct snd_pcm_substream *substream)
-{
-	struct snd_soc_pcm_runtime *rtd = substream->private_data;
-	struct snd_soc_component *component =
-			snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
-	int i;
-
-	dev_info(afe->dev, "%s(), end\n", __func__);
-	mt6789_afe_gpio_request(afe, false, MT6789_DAI_VOW, 0);
-
-	/* restore to fool ASoC */
-	for_each_rtd_components(rtd, i, component) {
-		pm_runtime_get_sync(component->dev);
-	}
-}
-
-static const struct snd_soc_ops mt6789_mt6366_vow_ops = {
-	.startup = mt6789_mt6366_vow_startup,
-	.shutdown = mt6789_mt6366_vow_shutdown,
-};
-#endif  // #if IS_ENABLED(CONFIG_MTK_VOW_SUPPORT)
-#endif
 
 /* FE */
 SND_SOC_DAILINK_DEFS(playback1,
@@ -695,33 +433,11 @@ SND_SOC_DAILINK_DEFS(hostless_src_aaudio,
 	DAILINK_COMP_ARRAY(COMP_CPU("Hostless SRC AAudio DAI")),
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
-#if IS_ENABLED(CONFIG_SND_SOC_MTK_BTCVSD) && !defined(CONFIG_FPGA_EARLY_PORTING)
+#if IS_ENABLED(CONFIG_SND_SOC_MTK_BTCVSD)
 SND_SOC_DAILINK_DEFS(btcvsd,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_PLATFORM("18050000.mtk-btcvsd-snd")));
-#endif
-#if IS_ENABLED(CONFIG_MTK_VOW_SUPPORT)  && !defined(CONFIG_FPGA_EARLY_PORTING)
-#if !defined(SKIP_SB_VOW)
-SND_SOC_DAILINK_DEFS(vow,
-	DAILINK_COMP_ARRAY(COMP_DUMMY()),
-	DAILINK_COMP_ARRAY(COMP_CODEC(DEVICE_MT6358_NAME,
-						"mt6358-snd-codec-vow")),
-	DAILINK_COMP_ARRAY(COMP_EMPTY()));
-#endif
-#endif
-#if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY) && !defined(CONFIG_FPGA_EARLY_PORTING)
-SND_SOC_DAILINK_DEFS(ultra,
-		DAILINK_COMP_ARRAY(COMP_DUMMY()),
-		DAILINK_COMP_ARRAY(COMP_DUMMY()),
-		DAILINK_COMP_ARRAY(COMP_PLATFORM("snd_scp_ultra")));
-#endif
-
-#if IS_ENABLED(CONFIG_MTK_SCP_AUDIO)
-SND_SOC_DAILINK_DEFS(scpspkprocess,
-	DAILINK_COMP_ARRAY(COMP_DUMMY()),
-	DAILINK_COMP_ARRAY(COMP_DUMMY()),
-	DAILINK_COMP_ARRAY(COMP_DUMMY()));
 #endif
 
 static struct snd_soc_dai_link mt6789_mt6366_dai_links[] = {
@@ -1094,37 +810,11 @@ static struct snd_soc_dai_link mt6789_mt6366_dai_links[] = {
 		SND_SOC_DAILINK_REG(hostless_src_aaudio),
 	},
 	/* BTCVSD */
-#if IS_ENABLED(CONFIG_SND_SOC_MTK_BTCVSD) && !defined(CONFIG_FPGA_EARLY_PORTING)
+#if IS_ENABLED(CONFIG_SND_SOC_MTK_BTCVSD)
 	{
 		.name = "BTCVSD",
 		.stream_name = "BTCVSD",
 		SND_SOC_DAILINK_REG(btcvsd),
-	},
-#endif
-	/* VoW */
-#if IS_ENABLED(CONFIG_MTK_VOW_SUPPORT) && !defined(CONFIG_FPGA_EARLY_PORTING)
-#if !defined(SKIP_SB_VOW)
-	{
-		.name = "VOW_Capture",
-		.stream_name = "VOW_Capture",
-		.ignore_suspend = 1,
-		.ops = &mt6789_mt6366_vow_ops,
-		SND_SOC_DAILINK_REG(vow),
-	},
-#endif
-#endif
-#if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY) && !defined(CONFIG_FPGA_EARLY_PORTING)
-	{
-		.name = "SCP_ULTRA_Playback",
-		.stream_name = "SCP_ULTRA_Playback",
-		SND_SOC_DAILINK_REG(ultra),
-	},
-#endif
-#if IS_ENABLED(CONFIG_MTK_SCP_AUDIO)
-	{
-		.name = "SCP_SPK_Process",
-		.stream_name = "SCP_SPK_Process",
-		SND_SOC_DAILINK_REG(scpspkprocess),
 	},
 #endif
 };
@@ -1143,51 +833,14 @@ static struct snd_soc_card mt6789_mt6366_soc_card = {
 	.num_dapm_routes = ARRAY_SIZE(mt6789_mt6366_routes),
 };
 
-#if IS_ENABLED(CONFIG_MTK_SCP_AUDIO)
-int mtk_update_scp_audio_info(struct snd_soc_card *card,
-			struct platform_device *pdev)
-{
-	struct snd_soc_dai_link *dai_link;
-	int i = 0;
-
-	/* find dai link of SCP_SPK_Process */
-	for_each_card_prelinks(card, i, dai_link) {
-		if (strcmp(dai_link->name, "SCP_SPK_Process") == 0) {
-			dai_link->cpus->name = NULL;
-			dai_link->cpus->dai_name = "audio_task_spk_process";
-			dai_link->platforms->name = "snd_scp_audio";
-			dai_link->platforms->dai_name = NULL;
-			dev_info(&pdev->dev, "scp audio updated\n");
-		}
-	}
-
-	return 0;
-}
-#endif
-
 static int mt6789_mt6366_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt6789_mt6366_soc_card;
-	struct device_node *platform_node, *spk_node;
+	struct device_node *platform_node;
 	struct mt6789_mt6366_priv *priv;
-	int ret, i;
 	struct snd_soc_dai_link *dai_link;
-#if IS_ENABLED(CONFIG_MTK_SCP_AUDIO)
-	struct device_node *scp_audio_node;
-	int spkProcessEnable = 0;
-#endif
+	int ret, i;
 
-	dev_info(&pdev->dev, "%s()\n", __func__);
-
-	/* update speaker type */
-	ret = mtk_spk_update_info(card, pdev);
-	if (ret) {
-		dev_err(&pdev->dev, "%s(), mtk_spk_update_info error\n",
-			__func__);
-		return -EINVAL;
-	}
-
-	/* get platform node */
 	platform_node = of_parse_phandle(pdev->dev.of_node,
 					 "mediatek,platform", 0);
 	if (!platform_node) {
@@ -1195,59 +848,10 @@ static int mt6789_mt6366_dev_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	/* get speaker codec node */
-	spk_node = of_get_child_by_name(pdev->dev.of_node,
-					"mediatek,speaker-codec");
-	if (!spk_node) {
-		dev_err(&pdev->dev,
-			"spk_node of_get_child_by_name fail\n");
-		return -EINVAL;
-	}
-
 	for_each_card_prelinks(card, i, dai_link) {
 		if (!dai_link->platforms->name)
 			dai_link->platforms->of_node = platform_node;
-
-		if (!strcmp(dai_link->name, "Speaker Codec")) {
-			ret = snd_soc_of_get_dai_link_codecs(
-						&pdev->dev, spk_node, dai_link);
-			if (ret < 0) {
-				dev_err(&pdev->dev,
-					"Speaker Codec get_dai_link fail: %d\n", ret);
-				return -EINVAL;
-			}
-		} else if (!strcmp(dai_link->name, "Speaker Codec Ref")) {
-			ret = snd_soc_of_get_dai_link_codecs(
-						&pdev->dev, spk_node, dai_link);
-			if (ret < 0) {
-				dev_err(&pdev->dev,
-					"Speaker Codec Ref get_dai_link fail: %d\n", ret);
-				return -EINVAL;
-			}
-		}
 	}
-
-#if IS_ENABLED(CONFIG_MTK_SCP_AUDIO)
-	/* get scp audio node */
-	scp_audio_node = of_parse_phandle(pdev->dev.of_node,
-					 "mediatek,scp-audio", 0);
-	if (scp_audio_node) {
-		dev_err(&pdev->dev, "got scp audio node\n");
-
-		ret = of_property_read_u32(scp_audio_node,
-					   "scp_spk_process_enable",
-					   &spkProcessEnable);
-		if (ret != 0) {
-			pr_info("%s cannot get spkProcessEnable\n", __func__);
-			spkProcessEnable = 0;
-		}
-		if (spkProcessEnable)
-			mtk_update_scp_audio_info(card, pdev);
-		pr_info("%s spkProcessEnable %d\n", __func__, spkProcessEnable);
-	} else {
-		dev_err(&pdev->dev, "can't find scp audio node\n");
-	}
-#endif
 
 	card->dev = &pdev->dev;
 
@@ -1258,8 +862,10 @@ static int mt6789_mt6366_dev_probe(struct platform_device *pdev)
 	 * boot with no mute control, which is unsafe.
 	 */
 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
-	if (!priv)
+	if (!priv) {
+		of_node_put(platform_node);
 		return -ENOMEM;
+	}
 
 	priv->ext_amp_gpio = devm_gpiod_get_optional(&pdev->dev,
 						     "fs1559-extamp",
@@ -1279,9 +885,10 @@ static int mt6789_mt6366_dev_probe(struct platform_device *pdev)
 		priv->dual_amp_gpio = NULL;
 	}
 	priv->rcv_amp_pulses = 1;
-	mt6789_priv = priv;
+	snd_soc_card_set_drvdata(card, priv);
 
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
+	of_node_put(platform_node);
 	if (ret) {
 		dev_err(&pdev->dev, "%s snd_soc_register_card fail %d\n",
 			__func__, ret);
@@ -1291,12 +898,11 @@ static int mt6789_mt6366_dev_probe(struct platform_device *pdev)
 	return 0;
 }
 
-#if IS_ENABLED(CONFIG_OF)
 static const struct of_device_id mt6789_mt6366_dt_match[] = {
 	{.compatible = "mediatek,mt6789-mt6366-sound",},
 	{}
 };
-#endif
+MODULE_DEVICE_TABLE(of, mt6789_mt6366_dt_match);
 
 static const struct dev_pm_ops mt6789_mt6366_pm_ops = {
 	.poweroff = snd_soc_poweroff,
@@ -1306,9 +912,7 @@ static const struct dev_pm_ops mt6789_mt6366_pm_ops = {
 static struct platform_driver mt6789_mt6366_driver = {
 	.driver = {
 		.name = "mt6789-mt6366",
-#if IS_ENABLED(CONFIG_OF)
 		.of_match_table = mt6789_mt6366_dt_match,
-#endif
 		.pm = &mt6789_mt6366_pm_ops,
 	},
 	.probe = mt6789_mt6366_dev_probe,

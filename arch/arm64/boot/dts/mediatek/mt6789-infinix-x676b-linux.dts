@@ -73,9 +73,6 @@
 		mediatek,platform = <0x12>;
 		fs1559-extamp-gpios = <0x0d 0x96 0x00>;
 		fs1559-dual-speaker-gpios = <0x0d 0x99 0x00>;
-
-		mediatek,speaker-codec {
-		};
 	};
 
 	gps@18c00000 {
