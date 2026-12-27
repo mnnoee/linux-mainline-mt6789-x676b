@@ -22,9 +22,11 @@ Mainline kernel port for the **Infinix Note 12 Pro (X676B)** based on upstream *
 - **Kernel / DTB:** `arch/arm64/boot/Image`, `arch/arm64/boot/dts/mediatek/mt6789-infinix-x676b-linux.dtb`
 - **Bootloader:** [U-Boot](https://github.com/mnnoee/u-boot-mtk-g99)
 - **Out-of-tree connectivity:** [mt6789-connectivity](https://github.com/mnnoee/mt6789-connectivity) (MediaTek MT6631 vendor modules: `wlan_gen4m` / `wmt_drv`)
+- **Native modem / VoLTE stack:** [x676b-modem-stack](https://github.com/mnnoee/x676b-modem-stack) (Android-free LTE data, SMS, CS voice, VoLTE HD Voice)
+- **VoLTE IPsec config fragments:** `arch/arm64/configs/x676b_volte.config` (`=y`) and `x676b_volte_m.config` (`=m`)
 
 ## Working
-- **Platform:** U-Boot boot, 8 GiB RAM, UFS (`sda/sdb/sdc`), microSD rootfs (`mmcblk0p1`), USB gadget (RNDIS + ACM), SSH, RTC, watchdog, ramoops/pstore, `cpufreq` (`performance`/`powersave`/`schedutil`, 2.0/2.2 GHz), `cpuidle` (`WFI`, `cpuoff_l`, `clusteroff_l`) with `systimer@10017000` (`mtk-clkevt`)
+- **Platform:** U-Boot boot, 8 GiB RAM, UFS (`sda/sdb/sdc`), rootfs on UFS `linux` (`/dev/sdc65`, `tranfs` reserved for recovery-linux), USB gadget (RNDIS + ACM), SSH, RTC, watchdog, ramoops/pstore, `cpufreq` (`performance`/`powersave`/`schedutil`, 2.0/2.2 GHz), `cpuidle` (`WFI`, `cpuoff_l`, `clusteroff_l`) with `systimer@10017000` (`mtk-clkevt`), clean reboot (~46–51 s to U-Boot)
 - **IOMMU:** `14016000.iommu` (`iommu_groups/0`: OVL, RDMA, VDEC `vcu-dma`, VENC, CAM)
 - **Display & GPU:** ILI7835 1080×2400 @ 60 fps (`OVL0→RDMA0→DSI0` direct-link, TE pacing), backlight, Mali-G57 MC2 via Panfrost (`EGL 1.5`, `OpenGL 3.1`, `OpenGL ES 3.1` Mesa 26.3.3)
 - **Input & Feedback:** FT5452 touch, PMIC/volume/power keys, AW8622x haptic (`vibrator`), OCP81375 **front** flash (`main:flash` / `LED1`)
@@ -44,21 +46,22 @@ Mainline kernel port for the **Infinix Note 12 Pro (X676B)** based on upstream *
 - **Power / Battery:** Unified `x676b-battery`, `rt9471`, `hl7138`, `x676b_fgadc`, `x676b_battery_algo`, NTC `BAT_TEMP`
 - **SCP / Sensors:** `mtk_scp_tinysys` + `x676b-scp-accel` (`mxc4005` accel, `mmc5603` magn, `stk33562` ALS/PS)
 - **Wi-Fi:** `wlan_gen4m` + `wmt_drv` + `mtk_btif_drv` + `vendor_syms` (2.4/5 GHz scan and connection verified)
+- **Modem (MD1), SMS, CS Voice & Native VoLTE HD Voice:** `md1:4 READY` (`GENPD_FLAG_NO_STAY_ON` fix), LTE data (`ccmni0` via `md1d at`, `ping 1.1.1.1` 3/3), SMS send (`AT+CMGS`, ASCII + Cyrillic UCS-2 PDU) & receive (`+CMT:` concat UCS-2), USSD (`AT+CUSD`), CS voice calls (full-duplex `8000 Hz, 2 ch`), and **100% native VoLTE / IMS HD Voice** (`REGISTER`→`401`→ISIM AKA→`ip xfrm`→`200 OK`→`INVITE`/`200 OK`/`ACK`/`BYE` + `RTP/AMR-WB/16000`, `23.85 kbps`, `HD` icon on peer phone). See [x676b-modem-stack](https://github.com/mnnoee/x676b-modem-stack).
+- **NFC (`nxp-nci-i2c`):** NXP PN557 (NCI 2.0, FW `12.41.16`), bank card (ISO14443-4) and **NTAG216 Type 2 Tag** (`CC=e1106d00`, 872 B, UTF-8 `NDEF` read) verified end-to-end
 - **Userspace:** Docker (`29.10.2`)
 
 ## Not Working
 - **ISP / Camera HAL:** no ISP, 3A, or hardware JPEG pipeline (RAW capture only)
 - **Mainline connectivity drivers:** Wi-Fi, BT, FM, and GNSS rely on out-of-tree vendor modules
-- **Voice calls / VoLTE / IMS / USSD / MMI:** no end-to-end in-call audio, call FSM, or IMS client
 - **Modem recovery / runtime restart:** no EE dump or Linux-side MD1 restart
 - **Video codecs:** no AV1, WMV, RV30, RV40, HEIF; VP9 with `tile_cols_log2 > 1` returns `-EINVAL`
 
 ## Not Tested on `7.4`
-- **Rear flash (`ocp81375:aux:flash` / `LED2`)**
-- **Modem (MD1):** `md1:4 READY`, `ccmni0` LTE data, SMS, outgoing calls
+- **Rear flash (`ocp81375:aux:flash` / `LED2`):** did not light up at `brightness=2` or `6` (`flash_fault` empty)
 - **VDEC bit-exactness:** full MD5 comparison against software `ffmpeg`
 - **Charging cycles:** active `Charging`, QC2.0 9 V, and PE2.0 auto-selection with cable replug
-- **NFC (`nxp-nci-i2c`):** NDEF tag read/write
+- **NFC write:** T2T `WRITE 0xA2` on NTAG216
+- **VoLTE extras:** persistent daemon for incoming VoLTE calls (`re-REGISTER`), speakerphone AEC
 - **Bluetooth / FM / GNSS:** live runtime tests on `7.4`
 - **USB host / OTG:** external peripherals
 - **Suspend-to-RAM:** `rtcwake -m mem`
