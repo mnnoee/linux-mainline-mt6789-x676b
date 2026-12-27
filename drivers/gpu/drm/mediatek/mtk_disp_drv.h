@@ -48,7 +48,7 @@ void mtk_dpi_stop(struct device *dev);
 unsigned int mtk_dpi_encoder_index(struct device *dev);
 
 void mtk_dsi_ddp_start(struct device *dev);
-void mtk_dsi_ddp_trigger(struct device *dev);
+void mtk_dsi_ddp_trigger(struct device *dev, struct cmdq_pkt *cmdq_pkt);
 bool mtk_dsi_ddp_is_busy(struct device *dev);
 void mtk_dsi_ddp_stop(struct device *dev);
 bool mtk_dsi_is_cmd_mode(struct device *dev);
@@ -88,7 +88,7 @@ void mtk_ovl_bgclr_in_off(struct device *dev);
 void mtk_ovl_bypass_shadow(struct device *dev);
 int mtk_ovl_clk_enable(struct device *dev);
 void mtk_ovl_clk_disable(struct device *dev);
-void mtk_ovl_pre_trigger(struct device *dev);
+void mtk_ovl_pre_trigger(struct device *dev, struct cmdq_pkt *cmdq_pkt);
 void mtk_ovl_config(struct device *dev, unsigned int w,
 		    unsigned int h, unsigned int vrefresh,
 		    unsigned int bpc, struct cmdq_pkt *cmdq_pkt);

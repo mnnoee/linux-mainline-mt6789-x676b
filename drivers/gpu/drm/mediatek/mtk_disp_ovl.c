@@ -286,12 +286,14 @@ void mtk_ovl_start(struct device *dev)
 	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_EN);
 }
 
-void mtk_ovl_pre_trigger(struct device *dev)
+void mtk_ovl_pre_trigger(struct device *dev, struct cmdq_pkt *cmdq_pkt)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
-	writel(0x1, ovl->regs + DISP_REG_OVL_RST);
-	writel(0x0, ovl->regs + DISP_REG_OVL_RST);
+	mtk_ddp_write(cmdq_pkt, 0x1, &ovl->cmdq_reg, ovl->regs,
+		      DISP_REG_OVL_RST);
+	mtk_ddp_write(cmdq_pkt, 0x0, &ovl->cmdq_reg, ovl->regs,
+		      DISP_REG_OVL_RST);
 }
 
 void mtk_ovl_stop(struct device *dev)

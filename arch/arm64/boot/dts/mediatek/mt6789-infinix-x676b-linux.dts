@@ -1578,6 +1578,9 @@
 			interrupts = <0x00 0x11d 0x04 0x00>;
 			power-domains = <&pmu 0x0a>;
 			clocks = <&mmsys 0x00>;
+			mediatek,gce-client-reg = <0x200 0x01 0x1000 0x1000>;
+			/* CMDQ_EVENT_DISP_DSI0_FRAME_DONE, CMDQ_EVENT_DISP_DSI0_TE_ENG_EVENT */
+			mediatek,gce-events = <0x19a>, <0x1c2>;
 			status = "okay";
 		};
 
@@ -1589,6 +1592,7 @@
 			clocks = <&mmsys 0x02>;
 			/* LARB0: OVL_RDMA0 (port 2) + OVL_RDMA0_HDR (port 1) */
 			iommus = <&iommu 0x02>, <&iommu 0x01>;
+			mediatek,gce-client-reg = <0x200 0x01 0x5000 0x1000>;
 			status = "okay";
 		};
 
@@ -1601,6 +1605,7 @@
 			mediatek,rdma-fifo-size = <0xbf60>;
 			/* LARB1: DISP_RDMA0 (port 2) */
 			iommus = <&iommu 0x22>;
+			mediatek,gce-client-reg = <0x200 0x01 0x7000 0x1000>;
 			status = "okay";
 		};
 
@@ -1649,6 +1654,7 @@
 			clock-names = "engine", "digital", "hs";
 			phys = <&mipi_tx0>;
 			phy-names = "dphy";
+			mediatek,gce-client-reg = <0x200 0x02 0x3000 0x1000>;
 			#address-cells = <0x01>;
 			#size-cells = <0x00>;
 			status = "okay";

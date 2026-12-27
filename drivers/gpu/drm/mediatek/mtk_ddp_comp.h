@@ -58,8 +58,8 @@ struct mtk_ddp_comp_funcs {
 		       unsigned int bpc, struct cmdq_pkt *cmdq_pkt);
 	void (*start)(struct device *dev);
 	void (*stop)(struct device *dev);
-	void (*pre_trigger)(struct device *dev);
-	void (*trigger)(struct device *dev);
+	void (*pre_trigger)(struct device *dev, struct cmdq_pkt *cmdq_pkt);
+	void (*trigger)(struct device *dev, struct cmdq_pkt *cmdq_pkt);
 	bool (*is_busy)(struct device *dev);
 	bool (*is_cmd_mode)(struct device *dev);
 	void (*mem_config)(struct device *dev, dma_addr_t addr,
@@ -167,10 +167,11 @@ static inline void mtk_ddp_comp_stop(struct mtk_ddp_comp *comp)
 		comp->funcs->stop(comp->dev);
 }
 
-static inline void mtk_ddp_comp_pre_trigger(struct mtk_ddp_comp *comp)
+static inline void mtk_ddp_comp_pre_trigger(struct mtk_ddp_comp *comp,
+					    struct cmdq_pkt *cmdq_pkt)
 {
 	if (comp->funcs && comp->funcs->pre_trigger)
-		comp->funcs->pre_trigger(comp->dev);
+		comp->funcs->pre_trigger(comp->dev, cmdq_pkt);
 }
 
 static inline bool mtk_ddp_comp_is_busy(struct mtk_ddp_comp *comp)
@@ -181,10 +182,11 @@ static inline bool mtk_ddp_comp_is_busy(struct mtk_ddp_comp *comp)
 	return false;
 }
 
-static inline void mtk_ddp_comp_trigger(struct mtk_ddp_comp *comp)
+static inline void mtk_ddp_comp_trigger(struct mtk_ddp_comp *comp,
+					struct cmdq_pkt *cmdq_pkt)
 {
 	if (comp->funcs && comp->funcs->trigger)
-		comp->funcs->trigger(comp->dev);
+		comp->funcs->trigger(comp->dev, cmdq_pkt);
 }
 
 static inline bool mtk_ddp_comp_is_cmd_mode(struct mtk_ddp_comp *comp)

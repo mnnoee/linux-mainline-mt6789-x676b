@@ -13,6 +13,7 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
+#include <linux/soc/mediatek/mtk-cmdq.h>
 #include <linux/units.h>
 
 #include <video/mipi_display.h>
@@ -229,6 +230,7 @@ struct mtk_dsi {
 	struct phy *phy;
 
 	void __iomem *regs;
+	struct cmdq_client_reg cmdq_reg;
 
 	struct clk *engine_clk;
 	struct clk *digital_clk;
@@ -1209,7 +1211,7 @@ bool mtk_dsi_ddp_is_busy(struct device *dev)
 	return !!(readl(dsi->regs + DSI_INTSTA) & DSI_BUSY);
 }
 
-void mtk_dsi_ddp_trigger(struct device *dev)
+void mtk_dsi_ddp_trigger(struct device *dev, struct cmdq_pkt *cmdq_pkt)
 {
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);
 	u32 start;
@@ -1221,13 +1223,18 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 		return;
 
 	if (dsi->driver_data->poll_cmd_done) {
-		if (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY)
+		if (!cmdq_pkt && (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY))
 			return;
-		writel(DSI_CMDQ_MEM_START, dsi->regs + dsi->driver_data->reg_cmdq_off);
-		writel(1, dsi->regs + DSI_CMDQ_SIZE);
-		writel(0x8001, dsi->regs + DSI_CMDQ_SIZE);
-		writel(0, dsi->regs + DSI_START);
-		writel(1, dsi->regs + DSI_START);
+		mtk_ddp_write(cmdq_pkt, DSI_CMDQ_MEM_START, &dsi->cmdq_reg,
+			      dsi->regs, dsi->driver_data->reg_cmdq_off);
+		mtk_ddp_write(cmdq_pkt, 1, &dsi->cmdq_reg,
+			      dsi->regs, DSI_CMDQ_SIZE);
+		mtk_ddp_write(cmdq_pkt, 0x8001, &dsi->cmdq_reg,
+			      dsi->regs, DSI_CMDQ_SIZE);
+		mtk_ddp_write(cmdq_pkt, 0, &dsi->cmdq_reg,
+			      dsi->regs, DSI_START);
+		mtk_ddp_write(cmdq_pkt, 1, &dsi->cmdq_reg,
+			      dsi->regs, DSI_START);
 		return;
 	}
 
@@ -1637,6 +1644,12 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	dsi->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dsi->regs))
 		return dev_err_probe(dev, PTR_ERR(dsi->regs), "Failed to ioremap memory\n");
+
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+	ret = cmdq_dev_get_client_reg(dev, &dsi->cmdq_reg, 0);
+	if (ret)
+		dev_dbg(dev, "get mediatek,gce-client-reg fail!\n");
+#endif
 
 	dsi->phy = devm_phy_get(dev, "dphy");
 	if (IS_ERR(dsi->phy))

@@ -74,6 +74,7 @@ struct mtk_crtc {
 	struct cmdq_client		cmdq_client;
 	struct cmdq_pkt			cmdq_handle;
 	u32				cmdq_event;
+	u32				cmdq_te_event;
 	u32				cmdq_vblank_cnt;
 	wait_queue_head_t		cb_blocking_queue;
 #endif
@@ -322,6 +323,12 @@ static void mtk_crtc_cmd_te_cb(void *data)
 	dsi_comp = mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1];
 	drm_crtc_handle_vblank(&mtk_crtc->base);
 
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+	/* When GCE/CMDQ owns command-mode commits, TE IRQ only feeds vblank. */
+	if (mtk_crtc->cmdq_client.chan)
+		return;
+#endif
+
 	if (mtk_ddp_comp_is_busy(dsi_comp))
 		return;
 
@@ -391,9 +398,9 @@ static void mtk_crtc_cmd_te_cb(void *data)
 		}
 
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
-			mtk_ddp_comp_pre_trigger(mtk_crtc->ddp_comp[i]);
+			mtk_ddp_comp_pre_trigger(mtk_crtc->ddp_comp[i], NULL);
 		mtk_mutex_enable(mtk_crtc->mutex);
-		mtk_ddp_comp_trigger(dsi_comp);
+		mtk_ddp_comp_trigger(dsi_comp, NULL);
 	} else {
 		mtk_crtc_finish_page_flip(mtk_crtc);
 	}
@@ -580,8 +587,18 @@ static void ddp_cmdq_cb(struct mbox_client *cl, void *mssg)
 	pm_runtime_mark_last_busy(cmdq_cl->chan->mbox->dev);
 	pm_runtime_put_autosuspend(cmdq_cl->chan->mbox->dev);
 
-	if (data->sta < 0)
+	if (data->sta < 0) {
+		drm_err_ratelimited(mtk_crtc->base.dev,
+				    "mtk_crtc %d CMDQ callback error: %d\n",
+				    drm_crtc_index(&mtk_crtc->base), data->sta);
+		if (mtk_crtc->te_mode) {
+			mtk_crtc_complete_inflight_event(mtk_crtc);
+			mtk_crtc_finish_page_flip(mtk_crtc);
+		}
+		mtk_crtc->cmdq_vblank_cnt = 0;
+		wake_up(&mtk_crtc->cb_blocking_queue);
 		return;
+	}
 
 	state = to_mtk_crtc_state(mtk_crtc->base.state);
 
@@ -623,6 +640,12 @@ ddp_cmdq_cb_out:
 	}
 
 	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
+
+	if (mtk_crtc->te_mode) {
+		mtk_crtc_complete_inflight_event(mtk_crtc);
+		if (READ_ONCE(mtk_crtc->cmd_fb_retire_cnt) > 0)
+			schedule_work(&mtk_crtc->cmd_retire_work);
+	}
 
 	mtk_crtc->cmdq_vblank_cnt = 0;
 	wake_up(&mtk_crtc->cb_blocking_queue);
@@ -904,9 +927,33 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 	if (mtk_crtc->cmdq_client.chan) {
 		mbox_flush(mtk_crtc->cmdq_client.chan, 2000);
 		cmdq_handle->cmd_buf_size = 0;
-		cmdq_pkt_clear_event(cmdq_handle, mtk_crtc->cmdq_event);
-		cmdq_pkt_wfe(cmdq_handle, mtk_crtc->cmdq_event, false);
-		mtk_crtc_ddp_config(crtc, cmdq_handle);
+		if (mtk_crtc->te_mode) {
+			struct mtk_ddp_comp *dsi_comp =
+				mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1];
+
+			if (mtk_crtc->enabled) {
+				cmdq_pkt_clear_event(cmdq_handle,
+						     mtk_crtc->cmdq_te_event);
+				cmdq_pkt_wfe(cmdq_handle,
+					     mtk_crtc->cmdq_te_event, true);
+			}
+			cmdq_pkt_clear_event(cmdq_handle, mtk_crtc->cmdq_event);
+			mtk_crtc_ddp_config(crtc, cmdq_handle);
+			if (mtk_crtc->enabled) {
+				for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+					mtk_ddp_comp_pre_trigger(mtk_crtc->ddp_comp[i],
+								 cmdq_handle);
+				mtk_mutex_enable_by_cmdq(mtk_crtc->mutex,
+							 cmdq_handle);
+				mtk_ddp_comp_trigger(dsi_comp, cmdq_handle);
+				cmdq_pkt_wfe(cmdq_handle, mtk_crtc->cmdq_event,
+					     true);
+			}
+		} else {
+			cmdq_pkt_clear_event(cmdq_handle, mtk_crtc->cmdq_event);
+			cmdq_pkt_wfe(cmdq_handle, mtk_crtc->cmdq_event, false);
+			mtk_crtc_ddp_config(crtc, cmdq_handle);
+		}
 		cmdq_pkt_eoc(cmdq_handle);
 		dma_sync_single_for_device(mtk_crtc->cmdq_client.chan->mbox->dev,
 					   cmdq_handle->pa_base,
@@ -1506,24 +1553,20 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 						 "mediatek,gce-events",
 						 i,
 						 &mtk_crtc->cmdq_event);
-		if (ret) {
-			/*
-			 * No mainline "mediatek,gce-events" property: leave the
-			 * channel alone.  Forcing a vendor event here (0x1b2,
-			 * disp_mutex0_eof) keeps the channel allocated, but the
-			 * command-mode flip completion is then skipped and every
-			 * atomic commit waits the full 10 s flip_done timeout.
-			 */
-		}
+		if (!ret && mtk_crtc->te_mode)
+			ret = of_property_read_u32_index(priv->mutex_node,
+							 "mediatek,gce-events",
+							 i + 1,
+							 &mtk_crtc->cmdq_te_event);
 		if (ret) {
 			dev_dbg(dev, "mtk_crtc %d failed to get mediatek,gce-events property\n",
 				drm_crtc_index(&mtk_crtc->base));
 			mbox_free_channel(mtk_crtc->cmdq_client.chan);
 			mtk_crtc->cmdq_client.chan = NULL;
 		} else {
-			dev_info(dev, "mtk_crtc %d: CMDQ active, event 0x%x\n",
+			dev_info(dev, "mtk_crtc %d: CMDQ active, event 0x%x (te 0x%x)\n",
 				 drm_crtc_index(&mtk_crtc->base),
-				 mtk_crtc->cmdq_event);
+				 mtk_crtc->cmdq_event, mtk_crtc->cmdq_te_event);
 			ret = cmdq_pkt_create(&mtk_crtc->cmdq_client,
 					      &mtk_crtc->cmdq_handle,
 					      PAGE_SIZE);
