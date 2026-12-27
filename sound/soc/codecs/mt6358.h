@@ -2307,90 +2307,6 @@ enum {
 /* set only during init */
 int mt6358_set_mtkaif_protocol(struct snd_soc_component *cmpnt,
 			       int mtkaif_protocol);
-#endif /* __MT6358_H__ */
-
-/* ---- vendor codec infrastructure needed by the DC trim ---- */
-#define ANALOG_HPTRIM
-
-enum { AUXADC_AVG_256 = 4 };
-
-#define TRIM_TIMES 7
-#define TRIM_DISCARD_NUM 1
-#define TRIM_USEFUL_NUM (TRIM_TIMES - (TRIM_DISCARD_NUM * 2))
-
-#define HPTRIM_L_SHIFT 4
-#define HPTRIM_R_SHIFT 8
-#define HPFINETRIM_L_SHIFT 6
-#define HPFINETRIM_R_SHIFT 10
-#define HPTRIM_EN_SHIFT 12
-#define HPTRIM_L_MASK (0xf << HPTRIM_L_SHIFT)
-#define HPTRIM_R_MASK (0xf << HPTRIM_R_SHIFT)
-#define HPFINETRIM_L_MASK (0x3 << HPFINETRIM_L_SHIFT)
-#define HPFINETRIM_R_MASK (0x3 << HPFINETRIM_R_SHIFT)
-#define HPTRIM_EN_MASK (0x1 << HPTRIM_EN_SHIFT)
-
-#define MT6358_LDO_VAUD28_CON0 0x1ac4
-
-struct ana_offset {
-	int enable;
-	int hp_trim_code[2];
-	int hp_fine_trim[2];
-};
-
-struct dc_trim_data {
-	bool calibrated;
-	int hp_offset[2];
-	int hp_trim_offset[2];
-	int spk_l_offset;
-	int pre_comp_value[2];
-	int mic_vinp_mv;
-	int dc_compensation_disabled;
-	unsigned int hp_3_pole_trim_setting;
-	unsigned int hp_4_pole_trim_setting;
-	unsigned int spk_hp_3_pole_trim_setting;
-	unsigned int spk_hp_4_pole_trim_setting;
-	struct ana_offset hp_3_pole_ana_offset;
-	struct ana_offset hp_4_pole_ana_offset;
-	struct ana_offset spk_3_pole_ana_offset;
-	struct ana_offset spk_4_pole_ana_offset;
-};
-
-struct mt6358_codec_ops {
-	int (*enable_dc_compensation)(bool enable);
-	int (*set_lch_dc_compensation)(int value);
-	int (*set_rch_dc_compensation)(int value);
-	int (*adda_dl_gain_control)(bool mute);
-};
-
-enum {
-	HP_INPUT_MUX_OPEN = 0,
-	HP_INPUT_MUX_LOL,
-	HP_INPUT_MUX_IDACR,
-	HP_INPUT_MUX_HS,
-};
-
-enum {
-	TRIM_BUF_MUX_OPEN = 0,
-	TRIM_BUF_MUX_HPL,
-	TRIM_BUF_MUX_HPR,
-	TRIM_BUF_MUX_HSP,
-	TRIM_BUF_MUX_HSN,
-	TRIM_BUF_MUX_LOLP,
-	TRIM_BUF_MUX_LOLN,
-	TRIM_MUX_AU_REFN,
-	TRIM_MUX_AVSS28,
-	TRIM_MUX_AVSS28_2,
-	TRIM_MUX_UNUSED,
-	TRIM_BUF_MUX_GROUND,
-};
-
-enum {
-	TRIM_BUF_GAIN_0DB = 0,
-	TRIM_BUF_GAIN_6DB,
-	TRIM_BUF_GAIN_12DB,
-	TRIM_BUF_GAIN_18DB,
-};
-
 /* ported from vendor for ACCDET */
 #define MT6358_AUXADC_DSN_ID                 0x1000
 #define MT6358_AUXADC_DSN_REV0               0x1002
@@ -3323,3 +3239,5 @@ enum {
 #define ACCDET_STATE_AB_10		(0x02)
 #define ACCDET_STATE_AB_11		(0x03)
 #define ACCDET_EINT0_IVAL_B2_6_10	(0x0444)
+
+#endif /* __MT6358_H__ */
