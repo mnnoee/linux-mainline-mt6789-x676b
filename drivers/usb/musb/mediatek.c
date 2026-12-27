@@ -51,7 +51,24 @@ struct mtk_glue {
 	struct clk_bulk_data clks[MTK_MUSB_CLKS_NUM];
 	enum usb_role role;
 	struct usb_role_switch *role_sw;
+	bool phy_on;
 };
+
+static void mtk_musb_phy_power_on(struct mtk_glue *glue)
+{
+	if (!glue->phy_on) {
+		phy_power_on(glue->phy);
+		glue->phy_on = true;
+	}
+}
+
+static void mtk_musb_phy_power_off(struct mtk_glue *glue)
+{
+	if (glue->phy_on) {
+		phy_power_off(glue->phy);
+		glue->phy_on = false;
+	}
+}
 
 static int mtk_musb_clks_get(struct mtk_glue *glue)
 {
@@ -79,36 +96,43 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		musb->xceiv->otg->state = OTG_STATE_A_WAIT_VRISE;
 		glue->phy_mode = PHY_MODE_USB_HOST;
 		new_role = USB_ROLE_HOST;
-		if (glue->role == USB_ROLE_NONE)
-			phy_power_on(glue->phy);
-
 		/*
-		 * Drop gadget D+ pull-up before acting as host and force
-		 * IDDIG low before asserting SESSION so MUSB starts as an
-		 * A-device instead of staying stuck in B-device mode.
+		 * Drop SOFTCONN and cycle PHY power on direct DEVICE -> HOST
+		 * transitions so MUSB sees a clean IDDIG/VBUS edge and enters
+		 * A-device host mode instead of staying stuck in B-device mode.
 		 */
 		power &= ~MUSB_POWER_SOFTCONN;
 		musb_writeb(musb->mregs, MUSB_POWER, power);
-		phy_set_mode(glue->phy, glue->phy_mode);
-		if (devctl & MUSB_DEVCTL_SESSION) {
-			devctl &= ~MUSB_DEVCTL_SESSION;
-			musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
-			udelay(100);
+		musb_writeb(musb->mregs, MUSB_DEVCTL, 0);
+		if (glue->role == USB_ROLE_DEVICE) {
+			mtk_musb_phy_power_off(glue);
+			mdelay(5);
 		}
-		devctl |= MUSB_DEVCTL_SESSION;
-		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+		phy_set_mode(glue->phy, glue->phy_mode);
+		mtk_musb_phy_power_on(glue);
+		udelay(100);
+		musb_writeb(musb->mregs, MUSB_DEVCTL, MUSB_DEVCTL_SESSION);
 		MUSB_HST_MODE(musb);
 		break;
 	case USB_ROLE_DEVICE:
 		musb->xceiv->otg->state = OTG_STATE_B_IDLE;
 		glue->phy_mode = PHY_MODE_USB_DEVICE;
 		new_role = USB_ROLE_DEVICE;
-		devctl &= ~MUSB_DEVCTL_SESSION;
-		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
-		if (glue->role == USB_ROLE_NONE)
-			phy_power_on(glue->phy);
-
+		/*
+		 * Drop SOFTCONN and clear DEVCTL before cycling PHY power so
+		 * direct HOST -> DEVICE transitions present a real VBUSVALID
+		 * / SESSEND edge to MUSB and re-enable the D+ pull-up.
+		 */
+		power &= ~MUSB_POWER_SOFTCONN;
+		musb_writeb(musb->mregs, MUSB_POWER, power);
+		musb_writeb(musb->mregs, MUSB_DEVCTL, 0);
+		if (glue->role == USB_ROLE_HOST) {
+			mtk_musb_phy_power_off(glue);
+			mdelay(5);
+		}
 		phy_set_mode(glue->phy, glue->phy_mode);
+		mtk_musb_phy_power_on(glue);
+		udelay(100);
 		if (musb->softconnect) {
 			power |= MUSB_POWER_SOFTCONN;
 			musb_writeb(musb->mregs, MUSB_POWER, power);
@@ -123,8 +147,7 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		power &= ~MUSB_POWER_SOFTCONN;
 		musb_writeb(musb->mregs, MUSB_POWER, power);
 		phy_set_mode(glue->phy, glue->phy_mode);
-		if (glue->role != USB_ROLE_NONE)
-			phy_power_off(glue->phy);
+		mtk_musb_phy_power_off(glue);
 
 		break;
 	default:
@@ -310,6 +333,7 @@ static int mtk_musb_init(struct musb *musb)
 	ret = phy_power_on(glue->phy);
 	if (ret)
 		goto err_phy_power_on;
+	glue->phy_on = true;
 
 	phy_set_mode(glue->phy, glue->phy_mode);
 
@@ -366,7 +390,7 @@ static int mtk_musb_exit(struct musb *musb)
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 
 	mtk_otg_switch_exit(glue);
-	phy_power_off(glue->phy);
+	mtk_musb_phy_power_off(glue);
 	phy_exit(glue->phy);
 	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
 
