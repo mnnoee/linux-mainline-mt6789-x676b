@@ -76,6 +76,7 @@ struct mtk_crtc {
 	u32				cmdq_event;
 	u32				cmdq_te_event;
 	u32				cmdq_vblank_cnt;
+	bool				cmdq_inflight;
 	wait_queue_head_t		cb_blocking_queue;
 #endif
 
@@ -445,6 +446,7 @@ static void mtk_crtc_destroy(struct drm_crtc *crtc)
 			continue;
 
 		mtk_ddp_comp_unregister_vblank_cb(comp);
+		mtk_ddp_comp_unregister_cmdq_lock_cb(comp);
 	}
 
 	drm_crtc_cleanup(crtc);
@@ -596,7 +598,8 @@ static void ddp_cmdq_cb(struct mbox_client *cl, void *mssg)
 			mtk_crtc_finish_page_flip(mtk_crtc);
 		}
 		mtk_crtc->cmdq_vblank_cnt = 0;
-		wake_up(&mtk_crtc->cb_blocking_queue);
+		WRITE_ONCE(mtk_crtc->cmdq_inflight, false);
+		wake_up_all(&mtk_crtc->cb_blocking_queue);
 		return;
 	}
 
@@ -648,7 +651,25 @@ ddp_cmdq_cb_out:
 	}
 
 	mtk_crtc->cmdq_vblank_cnt = 0;
-	wake_up(&mtk_crtc->cb_blocking_queue);
+	WRITE_ONCE(mtk_crtc->cmdq_inflight, false);
+	wake_up_all(&mtk_crtc->cb_blocking_queue);
+}
+
+static void mtk_crtc_cmdq_lock(void *data)
+{
+	struct mtk_crtc *mtk_crtc = data;
+
+	mutex_lock(&mtk_crtc->hw_lock);
+	wait_event_timeout(mtk_crtc->cb_blocking_queue,
+			   !READ_ONCE(mtk_crtc->cmdq_inflight),
+			   msecs_to_jiffies(100));
+}
+
+static void mtk_crtc_cmdq_unlock(void *data)
+{
+	struct mtk_crtc *mtk_crtc = data;
+
+	mutex_unlock(&mtk_crtc->hw_lock);
 }
 #endif
 
@@ -975,7 +996,11 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 		if (pm_runtime_resume_and_get(mtk_crtc->cmdq_client.chan->mbox->dev) < 0)
 			goto update_config_out;
 
-		mbox_send_message(mtk_crtc->cmdq_client.chan, cmdq_handle);
+		WRITE_ONCE(mtk_crtc->cmdq_inflight, true);
+		if (mbox_send_message(mtk_crtc->cmdq_client.chan, cmdq_handle) < 0) {
+			WRITE_ONCE(mtk_crtc->cmdq_inflight, false);
+			wake_up_all(&mtk_crtc->cb_blocking_queue);
+		}
 		mbox_client_txdone(mtk_crtc->cmdq_client.chan, 0);
 		goto update_config_out;
 	}
@@ -1192,10 +1217,13 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	mtk_crtc_update_config(mtk_crtc, false);
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	/* Wait for planes to be disabled by cmdq */
-	if (mtk_crtc->cmdq_client.chan)
+	if (mtk_crtc->cmdq_client.chan) {
 		wait_event_timeout(mtk_crtc->cb_blocking_queue,
+				   !READ_ONCE(mtk_crtc->cmdq_inflight) &&
 				   mtk_crtc->cmdq_vblank_cnt == 0,
 				   msecs_to_jiffies(500));
+		WRITE_ONCE(mtk_crtc->cmdq_inflight, false);
+	}
 #endif
 	/*
 	 * Wait for planes to be disabled.  Skip the wait during system
@@ -1580,6 +1608,15 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 
 		/* for sending blocking cmd in crtc disable */
 		init_waitqueue_head(&mtk_crtc->cb_blocking_queue);
+		if (mtk_crtc->te_mode && mtk_crtc->cmdq_client.chan) {
+			struct mtk_ddp_comp *dsi_comp =
+				mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1];
+
+			mtk_ddp_comp_register_cmdq_lock_cb(dsi_comp,
+							   mtk_crtc_cmdq_lock,
+							   mtk_crtc_cmdq_unlock,
+							   mtk_crtc);
+		}
 	}
 #endif
 

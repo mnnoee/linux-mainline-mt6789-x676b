@@ -56,6 +56,11 @@ void mtk_dsi_register_vblank_cb(struct device *dev,
 				void (*vblank_cb)(void *),
 				void *vblank_cb_data);
 void mtk_dsi_unregister_vblank_cb(struct device *dev);
+void mtk_dsi_register_cmdq_lock_cb(struct device *dev,
+				   void (*cmdq_lock)(void *),
+				   void (*cmdq_unlock)(void *),
+				   void *cmdq_lock_data);
+void mtk_dsi_unregister_cmdq_lock_cb(struct device *dev);
 unsigned int mtk_dsi_encoder_index(struct device *dev);
 
 int mtk_gamma_clk_enable(struct device *dev);

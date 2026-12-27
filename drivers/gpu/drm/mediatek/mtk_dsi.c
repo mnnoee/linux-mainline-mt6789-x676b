@@ -253,6 +253,9 @@ struct mtk_dsi {
 	bool cmd_te_active;
 	void (*vblank_cb)(void *data);
 	void *vblank_cb_data;
+	void (*cmdq_lock)(void *data);
+	void (*cmdq_unlock)(void *data);
+	void *cmdq_lock_data;
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
 	const struct mtk_dsi_driver_data *driver_data;
@@ -1204,6 +1207,27 @@ void mtk_dsi_unregister_vblank_cb(struct device *dev)
 	WRITE_ONCE(dsi->vblank_cb_data, NULL);
 }
 
+void mtk_dsi_register_cmdq_lock_cb(struct device *dev,
+				   void (*cmdq_lock)(void *),
+				   void (*cmdq_unlock)(void *),
+				   void *cmdq_lock_data)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+
+	WRITE_ONCE(dsi->cmdq_lock_data, cmdq_lock_data);
+	WRITE_ONCE(dsi->cmdq_unlock, cmdq_unlock);
+	WRITE_ONCE(dsi->cmdq_lock, cmdq_lock);
+}
+
+void mtk_dsi_unregister_cmdq_lock_cb(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+
+	WRITE_ONCE(dsi->cmdq_lock, NULL);
+	WRITE_ONCE(dsi->cmdq_unlock, NULL);
+	WRITE_ONCE(dsi->cmdq_lock_data, NULL);
+}
+
 bool mtk_dsi_ddp_is_busy(struct device *dev)
 {
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);
@@ -1505,9 +1529,18 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	u32 dsi_mode;
 	int ret, i;
 
+	void (*cmdq_lock)(void *data);
+	void (*cmdq_unlock)(void *data);
+	void *cmdq_lock_data;
 	bool restore_hs = false;
 	bool pause_hw_te = false;
 	u32 val;
+
+	cmdq_lock = READ_ONCE(dsi->cmdq_lock);
+	cmdq_unlock = READ_ONCE(dsi->cmdq_unlock);
+	cmdq_lock_data = READ_ONCE(dsi->cmdq_lock_data);
+	if (cmdq_lock)
+		cmdq_lock(cmdq_lock_data);
 
 	mutex_lock(&dsi->cmd_lock);
 
@@ -1602,6 +1635,8 @@ restore_dsi_mode:
 	}
 
 	mutex_unlock(&dsi->cmd_lock);
+	if (cmdq_unlock)
+		cmdq_unlock(cmdq_lock_data);
 
 	return ret < 0 ? ret : recv_cnt;
 }

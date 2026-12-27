@@ -68,6 +68,11 @@ struct mtk_ddp_comp_funcs {
 				   void (*vblank_cb)(void *),
 				   void *vblank_cb_data);
 	void (*unregister_vblank_cb)(struct device *dev);
+	void (*register_cmdq_lock_cb)(struct device *dev,
+				      void (*cmdq_lock)(void *),
+				      void (*cmdq_unlock)(void *),
+				      void *cmdq_lock_data);
+	void (*unregister_cmdq_lock_cb)(struct device *dev);
 	void (*enable_vblank)(struct device *dev);
 	void (*disable_vblank)(struct device *dev);
 	unsigned int (*supported_rotations)(struct device *dev);
@@ -210,6 +215,22 @@ static inline void mtk_ddp_comp_unregister_vblank_cb(struct mtk_ddp_comp *comp)
 {
 	if (comp->funcs && comp->funcs->unregister_vblank_cb)
 		comp->funcs->unregister_vblank_cb(comp->dev);
+}
+
+static inline void mtk_ddp_comp_register_cmdq_lock_cb(struct mtk_ddp_comp *comp,
+						      void (*cmdq_lock)(void *),
+						      void (*cmdq_unlock)(void *),
+						      void *cmdq_lock_data)
+{
+	if (comp->funcs && comp->funcs->register_cmdq_lock_cb)
+		comp->funcs->register_cmdq_lock_cb(comp->dev, cmdq_lock,
+						   cmdq_unlock, cmdq_lock_data);
+}
+
+static inline void mtk_ddp_comp_unregister_cmdq_lock_cb(struct mtk_ddp_comp *comp)
+{
+	if (comp->funcs && comp->funcs->unregister_cmdq_lock_cb)
+		comp->funcs->unregister_cmdq_lock_cb(comp->dev);
 }
 
 static inline void mtk_ddp_comp_enable_vblank(struct mtk_ddp_comp *comp)
