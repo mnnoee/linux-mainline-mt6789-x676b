@@ -1006,6 +1006,8 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF)) {
 		bool on = scpsys_domain_is_on(pd);
 
+		if (on && MTK_SCPD_CAPS(pd, MTK_SCPD_MODEM_PWRSEQ))
+			pd->genpd.flags |= GENPD_FLAG_NO_STAY_ON;
 		pm_genpd_init(&pd->genpd, NULL, !on);
 	} else {
 		pm_genpd_init(&pd->genpd, NULL, false);
