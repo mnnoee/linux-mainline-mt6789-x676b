@@ -34,6 +34,7 @@ struct x676b_cam_mclk {
 	unsigned int mux;
 	struct gpio_desc *g_hwen, *g_vcamio, *g_vs2pmu;
 	struct regulator *v_camio, *v_camd, *v_cama1, *v_cama2;
+	unsigned int reg_en_mask;
 	bool powered;
 };
 
@@ -109,20 +110,26 @@ static int cam_ldo_set(bool on)
 	return ret;
 }
 
-static void cam_reg_set(struct regulator *r, int uV)
+static void cam_reg_set(struct x676b_cam_mclk *priv, unsigned int bit,
+			struct regulator *r, int uV)
 {
-	if (IS_ERR_OR_NULL(r))
+	if (IS_ERR_OR_NULL(r) || (priv->reg_en_mask & BIT(bit)))
 		return;
 	if (regulator_set_voltage(r, uV, uV))
 		return;
 	if (regulator_enable(r))
 		pr_warn("x676b-cam-mclk: cannot enable camera regulator\n");
+	else
+		priv->reg_en_mask |= BIT(bit);
 }
 
-static void cam_reg_off(struct regulator *r)
+static void cam_reg_off(struct x676b_cam_mclk *priv, unsigned int bit,
+			struct regulator *r)
 {
-	if (!IS_ERR_OR_NULL(r))
-		regulator_disable(r);
+	if (IS_ERR_OR_NULL(r) || !(priv->reg_en_mask & BIT(bit)))
+		return;
+	regulator_disable(r);
+	priv->reg_en_mask &= ~BIT(bit);
 }
 
 int x676b_cam_power_on(void)
@@ -146,10 +153,10 @@ int x676b_cam_power_on(void)
 	 * turns them on.  Do it here: I/O 1.8 V, digital 1.2 V, analog
 	 * 2.8 V for both camera groups.
 	 */
-	cam_reg_set(priv->v_camio, 1800000);
-	cam_reg_set(priv->v_camd, 1200000);
-	cam_reg_set(priv->v_cama1, 2800000);
-	cam_reg_set(priv->v_cama2, 2800000);
+	cam_reg_set(priv, 0, priv->v_camio, 1800000);
+	cam_reg_set(priv, 1, priv->v_camd, 1200000);
+	cam_reg_set(priv, 2, priv->v_cama1, 2800000);
+	cam_reg_set(priv, 3, priv->v_cama2, 2800000);
 	gpiod_set_value_cansleep(priv->g_vcamio, 1);
 	gpiod_set_value_cansleep(priv->g_vs2pmu, 1);
 	usleep_range(5000, 6000);
@@ -163,15 +170,15 @@ void x676b_cam_power_off(void)
 {
 	struct x676b_cam_mclk *priv = g_mclk;
 
-	if (!priv || !priv->g_hwen)
+	if (!priv || !priv->g_hwen || !priv->powered)
 		return;
 	gpiod_set_value_cansleep(priv->g_hwen, 0);
 	gpiod_set_value_cansleep(priv->g_vcamio, 0);
 	gpiod_set_value_cansleep(priv->g_vs2pmu, 0);
-	cam_reg_off(priv->v_cama2);
-	cam_reg_off(priv->v_cama1);
-	cam_reg_off(priv->v_camd);
-	cam_reg_off(priv->v_camio);
+	cam_reg_off(priv, 3, priv->v_cama2);
+	cam_reg_off(priv, 2, priv->v_cama1);
+	cam_reg_off(priv, 1, priv->v_camd);
+	cam_reg_off(priv, 0, priv->v_camio);
 	cam_ldo_set(false);
 	priv->powered = false;
 }
