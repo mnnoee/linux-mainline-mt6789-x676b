@@ -1272,7 +1272,7 @@
 				apmixedsys = <0x24>;
 				infracfg = <0x11>;
 				clocks = <0x25 0x00 0x25 0x06 0x25 0x07 0x25 0x05 0x25 0x01 0x25 0x02 0x25 0x04 0x25 0x03 0x25 0x08 0x25 0x09 0x11 0x20 0x11 0x25 0x25 0x0e 0x25 0x0f 0x25 0x10 0x25 0x11 0x25 0x12 0x25 0x13 0x25 0x14 0x25 0x0a 0x25 0x0b 0x25 0x0c 0x25 0x0d 0x24 0x0b 0x24 0x0c 0x10 0x75 0x10 0x76 0x10 0x03 0x10 0x87 0x10 0x24 0x10 0x88 0x10 0x5e 0x10 0x83 0x10 0x26 0x10 0x27 0x10 0x84 0x10 0x29 0x10 0x2a 0x10 0x94 0x10 0x95 0x10 0x96 0x10 0x97 0x10 0x9e 0x10 0x9f 0x10 0xa0 0x10 0xa1 0x10 0xa2 0x10 0xa3 0x10 0xa4 0x10 0x8e 0x10 0x37>;
-				pinctrl-names = "aud_clk_mosi_off", "aud_clk_mosi_on", "aud_clk_miso_off", "aud_clk_miso_on", "aud_dat_mosi_off", "aud_dat_mosi_on", "aud_dat_miso0_off", "aud_dat_miso0_on", "aud_dat_miso1_off", "aud_dat_miso1_on", "aud_gpio_i2s0_off", "aud_gpio_i2s0_on", "aud_gpio_i2s3_off", "aud_gpio_i2s3_on", "vow_dat_miso_off", "vow_dat_miso_on", "vow_clk_miso_off", "vow_clk_miso_on";
+				pinctrl-names = "aud_clk_mosi_off", "aud_clk_mosi_on", "aud_clk_miso_off", "aud_clk_miso_on", "aud_dat_mosi_off", "aud_dat_mosi_on", "aud_dat_miso0_off", "aud_dat_miso0_on", "aud_dat_miso1_off", "aud_dat_miso1_on", "aud_gpio_i2s0_off", "aud_gpio_i2s0_on", "aud_gpio_i2s3_off", "aud_gpio_i2s3_on";
 				pinctrl-0 = <0x26>;
 				pinctrl-1 = <0x27>;
 				pinctrl-2 = <0x28>;
@@ -1287,10 +1287,6 @@
 				pinctrl-11 = <0x36>;
 				pinctrl-12 = <0x37>;
 				pinctrl-13 = <0x38>;
-				pinctrl-14 = <0x39>;
-				pinctrl-15 = <0x3a>;
-				pinctrl-16 = <0x3b>;
-				pinctrl-17 = <0x3c>;
 				clock-names = "aud_afe_clk", "aud_dac_clk", "aud_dac_predis_clk", "aud_adc_clk", "aud_apll22m_clk", "aud_apll24m_clk", "aud_apll1_tuner_clk", "aud_apll2_tuner_clk", "aud_tml_clk", "aud_nle", "aud_infra_clk", "aud_infra_26m_clk", "aud_general3_asrc", "aud_connsys_i2s_asrc", "aud_general1_asrc", "aud_general2_asrc", "aud_dac_hires_clk", "aud_adc_hires_clk", "aud_adc_hires_tml", "aud_i2s1_bclk", "aud_i2s2_bclk", "aud_i2s3_bclk", "aud_i2s4_bclk", "aud_clk_apmixed_apll1", "aud_clk_apmixed_apll2", "top_mux_audio", "top_mux_audio_int", "top_mainpll_d4_d4", "top_mux_aud_1", "top_apll1_ck", "top_mux_aud_2", "top_apll2_ck", "top_mux_aud_eng1", "top_apll1_d4", "top_apll1_d8", "top_mux_aud_eng2", "top_apll2_d4", "top_apll2_d8", "top_i2s0_m_sel", "top_i2s1_m_sel", "top_i2s2_m_sel", "top_i2s3_m_sel", "top_apll12_div0", "top_apll12_div1", "top_apll12_div2", "top_apll12_div3", "top_apll12_div4", "top_apll12_divb", "top_apll12_div5", "top_mux_audio_h", "top_clk26m_clk";
 				phandle = <0x12>;
 			};
@@ -1766,6 +1762,7 @@
 				};
 			};
 
+			/* Shared gate-IC power enable (GPIO 12); kept high until verified independent from display/touch */
 			gate-ic-power {
 				gpio-hog;
 				gpios = <0x0c 0x00>;
@@ -2005,46 +2002,6 @@
 
 				pins_cmd3_dat {
 					pinmux = <0x3402>;
-					input-schmitt-enable;
-					bias-disable;
-				};
-			};
-
-			vow_dat_miso_off {
-				phandle = <0x39>;
-
-				pins_cmd1_dat {
-					pinmux = <0xaf00>;
-					input-enable;
-					bias-pull-down;
-				};
-			};
-
-			vow_dat_miso_on {
-				phandle = <0x3a>;
-
-				pins_cmd1_dat {
-					pinmux = <0xaf04>;
-					input-schmitt-enable;
-					bias-disable;
-				};
-			};
-
-			vow_clk_miso_off {
-				phandle = <0x3b>;
-
-				pins_cmd1_dat {
-					pinmux = <0xb000>;
-					input-enable;
-					bias-pull-down;
-				};
-			};
-
-			vow_clk_miso_on {
-				phandle = <0x3c>;
-
-				pins_cmd1_dat {
-					pinmux = <0xb004>;
 					input-schmitt-enable;
 					bias-disable;
 				};
