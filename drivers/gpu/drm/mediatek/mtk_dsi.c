@@ -250,7 +250,11 @@ struct mtk_dsi {
 	int irq;
 	/* Serializes host DCS transfers against output disable and HW TE gating */
 	struct mutex cmd_lock;
+	/* Protects DSI_INTEN, cmd_te_active, vblank_enabled, host_xfer_active */
+	spinlock_t irq_lock;
 	bool cmd_te_active;
+	bool vblank_enabled;
+	bool host_xfer_active;
 	void (*vblank_cb)(void *data);
 	void *vblank_cb_data;
 	void (*cmdq_lock)(void *data);
@@ -1003,8 +1007,21 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	dsi->lanes_ready = false;
 }
 
+static void mtk_dsi_update_te_inten_locked(struct mtk_dsi *dsi)
+{
+	if (dsi->cmd_te_active && dsi->enabled && dsi->vblank_enabled &&
+	    !dsi->host_xfer_active) {
+		writel(0, dsi->regs + DSI_INTSTA);
+		writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
+	} else {
+		writel(0, dsi->regs + DSI_INTEN);
+	}
+}
+
 static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 {
+	unsigned long flags;
+
 	if (dsi->enabled)
 		return;
 
@@ -1017,13 +1034,14 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, EXT_TE_EN);
 		if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
 			mtk_dsi_clk_hs_mode(dsi, 1);
-		writel(0, dsi->regs + DSI_INTSTA);
+		spin_lock_irqsave(&dsi->irq_lock, flags);
 		WRITE_ONCE(dsi->cmd_te_active, true);
 		dsi->enabled = true;
-		writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
+		mtk_dsi_update_te_inten_locked(dsi);
+		spin_unlock_irqrestore(&dsi->irq_lock, flags);
 		dev_dbg(dsi->host.dev,
-			"command mode HW TE enabled: CON=0x09000000 TXRX=0x%08x INTEN=0x%lx\n",
-			readl(dsi->regs + DSI_TXRX_CTRL), TE_RDY_INT_FLAG);
+			"command mode HW TE enabled: CON=0x09000000 TXRX=0x%08x vblank=%d\n",
+			readl(dsi->regs + DSI_TXRX_CTRL), dsi->vblank_enabled);
 		return;
 	}
 
@@ -1037,6 +1055,7 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 
 static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 {
+	unsigned long flags;
 	u32 val;
 
 	mutex_lock(&dsi->cmd_lock);
@@ -1050,7 +1069,10 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 
 	if (dsi->driver_data->poll_cmd_done &&
 	    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+		spin_lock_irqsave(&dsi->irq_lock, flags);
+		WRITE_ONCE(dsi->cmd_te_active, false);
 		writel(0, dsi->regs + DSI_INTEN);
+		spin_unlock_irqrestore(&dsi->irq_lock, flags);
 		synchronize_irq(dsi->irq);
 		mtk_dsi_mask(dsi, DSI_FRAME_TRIG, FRAME_TRIG_EN, 0);
 
@@ -1066,7 +1088,6 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, 0);
 		mtk_dsi_mask(dsi, DSI_CON_CTRL, CON_CTRL_TE_MODE, 0);
 		writel(0, dsi->regs + DSI_INTSTA);
-		WRITE_ONCE(dsi->cmd_te_active, false);
 		mtk_dsi_clk_hs_mode(dsi, 1);
 	}
 
@@ -1205,6 +1226,28 @@ void mtk_dsi_unregister_vblank_cb(struct device *dev)
 	WRITE_ONCE(dsi->vblank_cb, NULL);
 	synchronize_irq(dsi->irq);
 	WRITE_ONCE(dsi->vblank_cb_data, NULL);
+}
+
+void mtk_dsi_enable_vblank(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dsi->irq_lock, flags);
+	dsi->vblank_enabled = true;
+	mtk_dsi_update_te_inten_locked(dsi);
+	spin_unlock_irqrestore(&dsi->irq_lock, flags);
+}
+
+void mtk_dsi_disable_vblank(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dsi->irq_lock, flags);
+	dsi->vblank_enabled = false;
+	mtk_dsi_update_te_inten_locked(dsi);
+	spin_unlock_irqrestore(&dsi->irq_lock, flags);
 }
 
 void mtk_dsi_register_cmdq_lock_cb(struct device *dev,
@@ -1547,8 +1590,13 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	if (dsi->driver_data->poll_cmd_done &&
 	    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO) &&
 	    READ_ONCE(dsi->cmd_te_active)) {
+		unsigned long flags;
+
 		pause_hw_te = true;
+		spin_lock_irqsave(&dsi->irq_lock, flags);
+		dsi->host_xfer_active = true;
 		writel(0, dsi->regs + DSI_INTEN);
+		spin_unlock_irqrestore(&dsi->irq_lock, flags);
 		synchronize_irq(dsi->irq);
 
 		if (readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
@@ -1622,12 +1670,18 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 restore_dsi_mode:
 	if (restore_hs)
 		mtk_dsi_clk_hs_mode(dsi, 1);
-	if (pause_hw_te && dsi->enabled) {
-		mtk_dsi_mask(dsi, DSI_CON_CTRL, CON_CTRL_TE_MODE,
-			     CON_CTRL_TE_MODE);
-		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, EXT_TE_EN);
-		writel(0, dsi->regs + DSI_INTSTA);
-		writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
+	if (pause_hw_te) {
+		unsigned long flags;
+
+		if (dsi->enabled) {
+			mtk_dsi_mask(dsi, DSI_CON_CTRL, CON_CTRL_TE_MODE,
+				     CON_CTRL_TE_MODE);
+			mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, EXT_TE_EN);
+		}
+		spin_lock_irqsave(&dsi->irq_lock, flags);
+		dsi->host_xfer_active = false;
+		mtk_dsi_update_te_inten_locked(dsi);
+		spin_unlock_irqrestore(&dsi->irq_lock, flags);
 	}
 	if (dsi_mode & MODE) {
 		mtk_dsi_set_mode(dsi);
@@ -1696,6 +1750,7 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 
 	dsi->irq = irq_num;
 	mutex_init(&dsi->cmd_lock);
+	spin_lock_init(&dsi->irq_lock);
 
 	dsi->host.ops = &mtk_dsi_ops;
 	dsi->host.dev = dev;

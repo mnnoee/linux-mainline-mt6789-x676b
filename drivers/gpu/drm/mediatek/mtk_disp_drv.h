@@ -56,6 +56,8 @@ void mtk_dsi_register_vblank_cb(struct device *dev,
 				void (*vblank_cb)(void *),
 				void *vblank_cb_data);
 void mtk_dsi_unregister_vblank_cb(struct device *dev);
+void mtk_dsi_enable_vblank(struct device *dev);
+void mtk_dsi_disable_vblank(struct device *dev);
 void mtk_dsi_register_cmdq_lock_cb(struct device *dev,
 				   void (*cmdq_lock)(void *),
 				   void (*cmdq_unlock)(void *),

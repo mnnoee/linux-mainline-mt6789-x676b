@@ -414,6 +414,7 @@ void mtk_ovl_layer_on(struct device *dev, unsigned int idx,
 	mtk_ddp_write_mask(cmdq_pkt, BIT(idx), &ovl->cmdq_reg, ovl->regs,
 			   DISP_REG_OVL_SRC_CON, BIT(idx));
 	if (!cmdq_pkt)
+		/* Ensure OVL layer registers reach hardware before frame trigger */
 		wmb();
 }
 

@@ -1045,8 +1045,17 @@ static int mtk_crtc_enable_vblank(struct drm_crtc *crtc)
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
 
-	if (mtk_crtc->te_mode)
+	if (mtk_crtc->te_mode) {
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+		if (mtk_crtc->cmdq_client.chan && mtk_crtc->ddp_comp_nr) {
+			struct mtk_ddp_comp *dsi_comp =
+				mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1];
+
+			mtk_ddp_comp_enable_vblank(dsi_comp);
+		}
+#endif
 		return 0;
+	}
 
 	mtk_ddp_comp_enable_vblank(comp);
 
@@ -1058,8 +1067,17 @@ static void mtk_crtc_disable_vblank(struct drm_crtc *crtc)
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
 
-	if (mtk_crtc->te_mode)
+	if (mtk_crtc->te_mode) {
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+		if (mtk_crtc->cmdq_client.chan && mtk_crtc->ddp_comp_nr) {
+			struct mtk_ddp_comp *dsi_comp =
+				mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1];
+
+			mtk_ddp_comp_disable_vblank(dsi_comp);
+		}
+#endif
 		return;
+	}
 
 	mtk_ddp_comp_disable_vblank(comp);
 }
@@ -1178,6 +1196,15 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 	drm_crtc_vblank_on(crtc);
 	mtk_crtc->enabled = true;
 	mtk_crtc->te_mode = mtk_crtc_is_cmd_dsi(mtk_crtc);
+	if (mtk_crtc->te_mode && mtk_crtc->ddp_comp_nr) {
+		bool use_cpu_te = true;
+
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+		use_cpu_te = !mtk_crtc->cmdq_client.chan;
+#endif
+		if (use_cpu_te)
+			mtk_ddp_comp_enable_vblank(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
+	}
 }
 
 static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -1234,6 +1261,15 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 		drm_crtc_wait_one_vblank(crtc);
 
 	mtk_crtc_complete_inflight_event(mtk_crtc);
+	if (mtk_crtc->te_mode && mtk_crtc->ddp_comp_nr) {
+		bool use_cpu_te = true;
+
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+		use_cpu_te = !mtk_crtc->cmdq_client.chan;
+#endif
+		if (use_cpu_te)
+			mtk_ddp_comp_disable_vblank(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
+	}
 	drm_crtc_vblank_off(crtc);
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
 	mtk_ddp_comp_power_off(comp);
