@@ -278,8 +278,8 @@ void mtk_ovl_start(struct device *dev)
 	 * Do not enable layer 0 here: its address register still holds the
 	 * bootloader's physical framebuffer until the plane config runs, and
 	 * with the IOMMU attached that stale physical address raises a
-	 * translation fault.  mtk_ovl_layer_on() (or mtk_ovl_set_scanout())
-	 * programs the new IOVA and enables the layer afterwards.
+	 * translation fault.  mtk_ovl_layer_on() programs the new IOVA and
+	 * enables the layer afterwards.
 	 */
 	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_RDMA_CTRL(1));
 	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_SRC_CON);
@@ -331,79 +331,6 @@ static void mtk_ovl_set_bit_depth(struct device *dev, int idx, u32 format,
 	mtk_ddp_write_mask(cmdq_pkt, OVL_CON_CLRFMT_BIT_DEPTH(bit_depth, idx),
 			   &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_CLRFMT_EXT,
 			   OVL_CON_CLRFMT_BIT_DEPTH_MASK(idx));
-}
-
-/*
- * MT6789 direct path: point both overlay layers at the scanout buffer.
- * ddp_config only runs on atomic commits, but a command-mode panel needs
- * the layer programmed before the very first frame trigger.
- */
-static u32 mtk_ovl_scanout_con(struct mtk_disp_ovl *ovl, unsigned int format)
-{
-	switch (format) {
-	case DRM_FORMAT_RGB888:
-		return OVL_CON_CLRFMT_RGB888(ovl) | OVL_CON_ALPHA;
-	case DRM_FORMAT_BGR888:
-		return OVL_CON_CLRFMT_RGB888(ovl) | OVL_CON_BYTE_SWAP | OVL_CON_ALPHA;
-	case DRM_FORMAT_ABGR8888:
-	case DRM_FORMAT_XBGR8888:
-		return OVL_CON_CLRFMT_ARGB8888 | OVL_CON_BYTE_SWAP | OVL_CON_ALPHA;
-	case DRM_FORMAT_BGRA8888:
-	case DRM_FORMAT_BGRX8888:
-		return OVL_CON_CLRFMT_RGBA8888 | OVL_CON_BYTE_SWAP | OVL_CON_ALPHA;
-	case DRM_FORMAT_RGBA8888:
-	case DRM_FORMAT_RGBX8888:
-		return OVL_CON_CLRFMT_RGBA8888 | OVL_CON_ALPHA;
-	case DRM_FORMAT_ARGB8888:
-	case DRM_FORMAT_XRGB8888:
-	default:
-		return OVL_CON_CLRFMT_ARGB8888 | OVL_CON_ALPHA;
-	}
-}
-
-void mtk_ovl_set_scanout(struct device *dev, dma_addr_t addr,
-			 unsigned int pitch, unsigned int width,
-			 unsigned int height, unsigned int format)
-{
-	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
-	u32 con = mtk_ovl_scanout_con(ovl, format);
-	unsigned int gmc_thrshd_l, gmc_thrshd_h, gmc_value;
-	unsigned int i = 0;
-
-	/* Keep DATAPATH_CON clean (no OVL_BGCLR_SEL_IN) and enable Layer 0 only */
-	writel_relaxed(OVL_LAYER_SMI_ID_EN | OVL_GCLAST_EN | OVL_OUTPUT_CLAMP,
-		       ovl->regs + DISP_REG_OVL_DATAPATH_CON);
-
-	gmc_thrshd_l = GMC_THRESHOLD_LOW >>
-		       (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
-	gmc_thrshd_h = GMC_THRESHOLD_HIGH >>
-		       (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
-	if (ovl->data->gmc_bits == 10)
-		gmc_value = gmc_thrshd_h | (gmc_thrshd_h << 16);
-	else
-		gmc_value = gmc_thrshd_l | (gmc_thrshd_l << 8) |
-			    (gmc_thrshd_h << 16) | (gmc_thrshd_h << 24);
-
-	mtk_ddp_write_relaxed(NULL, con, &ovl->cmdq_reg, ovl->regs,
-			      DISP_REG_OVL_CON(i));
-	mtk_ddp_write_relaxed(NULL,
-			      (pitch & GENMASK(15, 0)) | OVL_CONST_BLEND,
-			      &ovl->cmdq_reg, ovl->regs,
-			      DISP_REG_OVL_PITCH(i));
-	mtk_ddp_write_relaxed(NULL, (height << 16) | width,
-			      &ovl->cmdq_reg, ovl->regs,
-			      DISP_REG_OVL_SRC_SIZE(i));
-	mtk_ddp_write_relaxed(NULL, 0, &ovl->cmdq_reg, ovl->regs,
-			      DISP_REG_OVL_OFFSET(i));
-	mtk_ddp_write_relaxed(NULL, lower_32_bits(addr), &ovl->cmdq_reg,
-			      ovl->regs, DISP_REG_OVL_ADDR(ovl, i));
-	mtk_ddp_write_relaxed(NULL, gmc_value, &ovl->cmdq_reg,
-			      ovl->regs, DISP_REG_OVL_RDMA_GMC(i));
-	mtk_ddp_write_relaxed(NULL, 0x1, &ovl->cmdq_reg, ovl->regs,
-			      DISP_REG_OVL_RDMA_CTRL(i));
-	writel_relaxed(BIT(0), ovl->regs + DISP_REG_OVL_SRC_CON);
-	wmb();
-	writel(0x1, ovl->regs + DISP_REG_OVL_EN);
 }
 
 void mtk_ovl_config(struct device *dev, unsigned int w,
@@ -484,6 +411,8 @@ void mtk_ovl_layer_on(struct device *dev, unsigned int idx,
 		      &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_RDMA_GMC(idx));
 	mtk_ddp_write_mask(cmdq_pkt, BIT(idx), &ovl->cmdq_reg, ovl->regs,
 			   DISP_REG_OVL_SRC_CON, BIT(idx));
+	if (!cmdq_pkt)
+		wmb();
 }
 
 void mtk_ovl_layer_off(struct device *dev, unsigned int idx,

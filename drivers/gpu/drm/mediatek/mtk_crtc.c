@@ -34,7 +34,16 @@
 #include "mtk_drm_drv.h"
 #include "mtk_plane.h"
 
-#define MTK_CMD_FB_RETIRE_MAX		8
+#define MTK_CMD_MAX_LAYERS		4
+#define MTK_CMD_FB_RETIRE_MAX		16
+
+struct mtk_cmd_layer_state {
+	struct mtk_plane_pending_state	pending;
+	struct drm_framebuffer		*fb;
+	unsigned int			pixel_blend_mode;
+	u16				alpha;
+	bool				dirty;
+};
 
 /*
  * struct mtk_crtc - MediaTek specific crtc structure.
@@ -85,18 +94,13 @@ struct mtk_crtc {
 
 	/* command-mode TE-driven scanout and deferred FB retire worker */
 	struct work_struct		cmd_retire_work;
-	dma_addr_t			cmd_prog_addr;
-	unsigned int			cmd_prog_pitch;
-	uint32_t			cmd_prog_fmt;
-	struct drm_framebuffer		*cmd_fb_cur;
-	dma_addr_t			cmd_fb_cur_addr;
-	unsigned int			cmd_fb_cur_pitch;
-	uint32_t			cmd_fb_cur_fmt;
-	struct drm_framebuffer		*cmd_fb_scanout;
+	struct mtk_cmd_layer_state	cmd_layers[MTK_CMD_MAX_LAYERS];
+	struct drm_framebuffer		*cmd_fb_scanout[MTK_CMD_MAX_LAYERS];
 	struct drm_framebuffer		*cmd_fb_retire[MTK_CMD_FB_RETIRE_MAX];
 	unsigned int			cmd_fb_retire_cnt;
 	spinlock_t			cmd_fb_lock;
 	bool				te_mode;
+	struct drm_pending_vblank_event	*cmd_pending_event;
 	struct drm_pending_vblank_event	*inflight_event;
 
 	struct mtk_ddp_comp		*ddp_comp[];
@@ -176,6 +180,9 @@ static void mtk_crtc_complete_inflight_event(struct mtk_crtc *mtk_crtc)
 }
 
 static void mtk_crtc_ddp_irq(void *data);
+static struct mtk_ddp_comp *mtk_ddp_comp_for_plane(struct drm_crtc *crtc,
+						   struct drm_plane *plane,
+						   unsigned int *local_layer);
 
 /*
  * The command-mode tick runs outside any atomic commit, so it must not
@@ -205,31 +212,61 @@ mtk_crtc_cmd_drain_retire(struct mtk_crtc *mtk_crtc)
 }
 
 static void
-mtk_crtc_cmd_cache_fb(struct mtk_crtc *mtk_crtc,
-		      struct drm_pending_vblank_event *event)
+mtk_crtc_cmd_cache_layers(struct mtk_crtc *mtk_crtc,
+			  struct drm_pending_vblank_event *event)
 {
-	struct drm_plane *plane = &mtk_crtc->planes[0];
-	struct drm_framebuffer *fb = NULL, *old;
-	dma_addr_t addr = 0;
-	unsigned int pitch = 0;
-	uint32_t fmt = 0;
+	struct drm_framebuffer *old_fbs[MTK_CMD_MAX_LAYERS] = {};
+	struct mtk_cmd_layer_state new_layers[MTK_CMD_MAX_LAYERS] = {};
+	unsigned int n = min_t(unsigned int, mtk_crtc->layer_nr,
+			       MTK_CMD_MAX_LAYERS);
 	bool had_event = false;
 	unsigned long flags;
+	unsigned int i;
 
-	if (plane->state && plane->state->fb) {
-		fb = plane->state->fb;
-		addr = drm_fb_dma_get_gem_addr(fb, plane->state, 0);
-		pitch = fb->pitches[0];
-		fmt = fb->format->format;
-		drm_framebuffer_get(fb);
+	for (i = 0; i < n; i++) {
+		struct drm_plane *plane = &mtk_crtc->planes[i];
+		struct mtk_plane_state *ps;
+
+		if (!plane->state)
+			continue;
+
+		ps = to_mtk_plane_state(plane->state);
+		new_layers[i].pending = ps->pending;
+		new_layers[i].pixel_blend_mode = ps->base.pixel_blend_mode;
+		new_layers[i].alpha = ps->base.alpha;
+		if (ps->pending.enable && ps->base.fb) {
+			new_layers[i].fb = ps->base.fb;
+			drm_framebuffer_get(new_layers[i].fb);
+		} else {
+			new_layers[i].pending.enable = false;
+		}
 	}
 
 	spin_lock_irqsave(&mtk_crtc->cmd_fb_lock, flags);
-	old = mtk_crtc->cmd_fb_cur;
-	mtk_crtc->cmd_fb_cur = fb;
-	mtk_crtc->cmd_fb_cur_addr = addr;
-	mtk_crtc->cmd_fb_cur_pitch = pitch;
-	mtk_crtc->cmd_fb_cur_fmt = fmt;
+	for (i = 0; i < n; i++) {
+		struct mtk_cmd_layer_state *cur = &mtk_crtc->cmd_layers[i];
+		struct mtk_cmd_layer_state *nxt = &new_layers[i];
+		bool changed;
+
+		old_fbs[i] = cur->fb;
+		changed = cur->dirty ||
+			  cur->pending.enable != nxt->pending.enable ||
+			  cur->pending.addr != nxt->pending.addr ||
+			  cur->pending.hdr_addr != nxt->pending.hdr_addr ||
+			  cur->pending.pitch != nxt->pending.pitch ||
+			  cur->pending.hdr_pitch != nxt->pending.hdr_pitch ||
+			  cur->pending.format != nxt->pending.format ||
+			  cur->pending.modifier != nxt->pending.modifier ||
+			  cur->pending.x != nxt->pending.x ||
+			  cur->pending.y != nxt->pending.y ||
+			  cur->pending.width != nxt->pending.width ||
+			  cur->pending.height != nxt->pending.height ||
+			  cur->pending.rotation != nxt->pending.rotation ||
+			  cur->pixel_blend_mode != nxt->pixel_blend_mode ||
+			  cur->alpha != nxt->alpha;
+		*cur = *nxt;
+		cur->dirty = changed;
+	}
 	if (event) {
 		spin_lock(&mtk_crtc->base.dev->event_lock);
 		had_event = !!mtk_crtc->event;
@@ -242,8 +279,10 @@ mtk_crtc_cmd_cache_fb(struct mtk_crtc *mtk_crtc,
 		drm_err(mtk_crtc->base.dev,
 			"new event while there is still a pending event\n");
 
-	if (old)
-		drm_framebuffer_put(old);
+	for (i = 0; i < n; i++) {
+		if (old_fbs[i])
+			drm_framebuffer_put(old_fbs[i]);
+	}
 }
 
 static void mtk_crtc_cmd_retire_work(struct work_struct *work)
@@ -269,13 +308,13 @@ static void mtk_crtc_cmd_te_cb(void *data)
 {
 	struct mtk_crtc *mtk_crtc = data;
 	struct mtk_ddp_comp *dsi_comp;
-	struct drm_framebuffer *fb;
-	dma_addr_t addr;
-	unsigned int pitch;
-	u32 fmt;
+	struct mtk_cmd_layer_state snap[MTK_CMD_MAX_LAYERS] = {};
+	unsigned int n = min_t(unsigned int, mtk_crtc->layer_nr,
+			       MTK_CMD_MAX_LAYERS);
+	bool has_active = false;
 	bool need_retire = false;
 	unsigned long flags;
-	int i;
+	unsigned int i;
 
 	if (!mtk_crtc->te_mode || !mtk_crtc->enabled || !mtk_crtc->ddp_comp_nr)
 		return;
@@ -290,58 +329,65 @@ static void mtk_crtc_cmd_te_cb(void *data)
 	mtk_crtc_complete_inflight_event(mtk_crtc);
 
 	spin_lock_irqsave(&mtk_crtc->cmd_fb_lock, flags);
-	fb = mtk_crtc->cmd_fb_cur;
-	addr = mtk_crtc->cmd_fb_cur_addr;
-	pitch = mtk_crtc->cmd_fb_cur_pitch;
-	fmt = mtk_crtc->cmd_fb_cur_fmt;
-	if (fb && addr) {
-		if (fb != mtk_crtc->cmd_fb_scanout) {
-			if (mtk_crtc->cmd_fb_scanout &&
-			    mtk_crtc->cmd_fb_retire_cnt < MTK_CMD_FB_RETIRE_MAX) {
-				mtk_crtc->cmd_fb_retire[mtk_crtc->cmd_fb_retire_cnt++] =
-					mtk_crtc->cmd_fb_scanout;
-				drm_framebuffer_get(fb);
-				mtk_crtc->cmd_fb_scanout = fb;
-			} else if (!mtk_crtc->cmd_fb_scanout) {
-				drm_framebuffer_get(fb);
-				mtk_crtc->cmd_fb_scanout = fb;
+	for (i = 0; i < n; i++) {
+		struct mtk_cmd_layer_state *cur = &mtk_crtc->cmd_layers[i];
+		struct drm_framebuffer *fb = cur->fb;
+
+		snap[i] = *cur;
+		cur->dirty = false;
+
+		if (fb && cur->pending.enable && cur->pending.addr) {
+			has_active = true;
+			if (fb != mtk_crtc->cmd_fb_scanout[i]) {
+				if (mtk_crtc->cmd_fb_scanout[i] &&
+				    mtk_crtc->cmd_fb_retire_cnt < MTK_CMD_FB_RETIRE_MAX) {
+					mtk_crtc->cmd_fb_retire[mtk_crtc->cmd_fb_retire_cnt++] =
+						mtk_crtc->cmd_fb_scanout[i];
+					drm_framebuffer_get(fb);
+					mtk_crtc->cmd_fb_scanout[i] = fb;
+				} else if (!mtk_crtc->cmd_fb_scanout[i]) {
+					drm_framebuffer_get(fb);
+					mtk_crtc->cmd_fb_scanout[i] = fb;
+				}
 			}
+		} else if (mtk_crtc->cmd_fb_scanout[i] &&
+			   mtk_crtc->cmd_fb_retire_cnt < MTK_CMD_FB_RETIRE_MAX) {
+			mtk_crtc->cmd_fb_retire[mtk_crtc->cmd_fb_retire_cnt++] =
+				mtk_crtc->cmd_fb_scanout[i];
+			mtk_crtc->cmd_fb_scanout[i] = NULL;
 		}
+	}
+	if (has_active) {
 		spin_lock(&mtk_crtc->base.dev->event_lock);
 		if (mtk_crtc->event && !mtk_crtc->inflight_event) {
 			mtk_crtc->inflight_event = mtk_crtc->event;
 			mtk_crtc->event = NULL;
 		}
 		spin_unlock(&mtk_crtc->base.dev->event_lock);
-	} else if (mtk_crtc->cmd_fb_scanout &&
-		   mtk_crtc->cmd_fb_retire_cnt < MTK_CMD_FB_RETIRE_MAX) {
-		mtk_crtc->cmd_fb_retire[mtk_crtc->cmd_fb_retire_cnt++] =
-			mtk_crtc->cmd_fb_scanout;
-		mtk_crtc->cmd_fb_scanout = NULL;
 	}
 	need_retire = mtk_crtc->cmd_fb_retire_cnt > 0;
 	spin_unlock_irqrestore(&mtk_crtc->cmd_fb_lock, flags);
 
-	if (fb && addr) {
-		if (addr != mtk_crtc->cmd_prog_addr ||
-		    pitch != mtk_crtc->cmd_prog_pitch ||
-		    fmt != mtk_crtc->cmd_prog_fmt) {
-			for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
-				struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+	if (has_active) {
+		for (i = 0; i < n; i++) {
+			struct mtk_plane_state ps = {};
+			struct mtk_ddp_comp *comp;
+			unsigned int local_layer;
 
-				if (comp->funcs && comp->funcs->scanout_config) {
-					comp->funcs->scanout_config(comp->dev,
-								    addr,
-								    pitch,
-								    mtk_crtc->base.mode.hdisplay,
-								    mtk_crtc->base.mode.vdisplay,
-								    fmt);
-					break;
-				}
-			}
-			mtk_crtc->cmd_prog_addr = addr;
-			mtk_crtc->cmd_prog_pitch = pitch;
-			mtk_crtc->cmd_prog_fmt = fmt;
+			if (!snap[i].dirty)
+				continue;
+
+			ps.pending = snap[i].pending;
+			ps.base.fb = snap[i].fb;
+			ps.base.pixel_blend_mode = snap[i].pixel_blend_mode;
+			ps.base.alpha = snap[i].alpha;
+
+			comp = mtk_ddp_comp_for_plane(&mtk_crtc->base,
+						      &mtk_crtc->planes[i],
+						      &local_layer);
+			if (comp)
+				mtk_ddp_comp_layer_config(comp, local_layer,
+							  &ps, NULL);
 		}
 
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
@@ -364,14 +410,15 @@ static void mtk_crtc_destroy(struct drm_crtc *crtc)
 	cancel_work_sync(&mtk_crtc->cmd_retire_work);
 
 	mtk_crtc_cmd_drain_retire(mtk_crtc);
-	if (mtk_crtc->cmd_fb_scanout) {
-		drm_framebuffer_put(mtk_crtc->cmd_fb_scanout);
-		mtk_crtc->cmd_fb_scanout = NULL;
-	}
-
-	if (mtk_crtc->cmd_fb_cur) {
-		drm_framebuffer_put(mtk_crtc->cmd_fb_cur);
-		mtk_crtc->cmd_fb_cur = NULL;
+	for (i = 0; i < MTK_CMD_MAX_LAYERS; i++) {
+		if (mtk_crtc->cmd_fb_scanout[i]) {
+			drm_framebuffer_put(mtk_crtc->cmd_fb_scanout[i]);
+			mtk_crtc->cmd_fb_scanout[i] = NULL;
+		}
+		if (mtk_crtc->cmd_layers[i].fb) {
+			drm_framebuffer_put(mtk_crtc->cmd_layers[i].fb);
+			mtk_crtc->cmd_layers[i].fb = NULL;
+		}
 	}
 	mtk_mutex_put(mtk_crtc->mutex);
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
@@ -1116,19 +1163,21 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
 	mtk_ddp_comp_power_off(comp);
 
-	mtk_crtc->cmd_prog_addr = 0;
-	mtk_crtc->cmd_prog_pitch = 0;
-	mtk_crtc->cmd_prog_fmt = 0;
 	{
-		struct drm_framebuffer *scanout;
+		struct drm_framebuffer *scanouts[MTK_CMD_MAX_LAYERS];
 		unsigned long flags;
 
 		spin_lock_irqsave(&mtk_crtc->cmd_fb_lock, flags);
-		scanout = mtk_crtc->cmd_fb_scanout;
-		mtk_crtc->cmd_fb_scanout = NULL;
+		for (i = 0; i < MTK_CMD_MAX_LAYERS; i++) {
+			scanouts[i] = mtk_crtc->cmd_fb_scanout[i];
+			mtk_crtc->cmd_fb_scanout[i] = NULL;
+			mtk_crtc->cmd_layers[i].dirty = true;
+		}
 		spin_unlock_irqrestore(&mtk_crtc->cmd_fb_lock, flags);
-		if (scanout)
-			drm_framebuffer_put(scanout);
+		for (i = 0; i < MTK_CMD_MAX_LAYERS; i++) {
+			if (scanouts[i])
+				drm_framebuffer_put(scanouts[i]);
+		}
 	}
 	mtk_crtc_cmd_drain_retire(mtk_crtc);
 
@@ -1160,22 +1209,25 @@ static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
 		event->pipe = drm_crtc_index(crtc);
 		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
 		mtk_crtc_state->base.event = NULL;
+		mtk_crtc->cmd_pending_event = event;
 	}
-
-	mtk_crtc_cmd_cache_fb(mtk_crtc, event);
 }
 
 static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 				  struct drm_atomic_commit *state)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	struct drm_pending_vblank_event *event = mtk_crtc->cmd_pending_event;
 	int i;
+
+	mtk_crtc->cmd_pending_event = NULL;
 
 	if (crtc->state->color_mgmt_changed)
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 			mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
 			mtk_ddp_ctm_set(mtk_crtc->ddp_comp[i], crtc->state);
 		}
+	mtk_crtc_cmd_cache_layers(mtk_crtc, event);
 	mtk_crtc_update_config(mtk_crtc, !!mtk_crtc->event);
 }
 
