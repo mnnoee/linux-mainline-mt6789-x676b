@@ -1911,6 +1911,14 @@
 				};
 			};
 
+			usb_iddig_default: usb-iddig-default {
+				pins-iddig {
+					pinmux = <0x4500>; /* GPIO69 FUNC0: USB IDDIG */
+					input-enable;
+					bias-pull-up = <0x65>; /* MTK_PUPD_SET_R1R0_01 */
+				};
+			};
+
 			aud_gpio_i2s0_off {
 				phandle = <0x35>;
 
@@ -2084,7 +2092,18 @@
 			ranges;
 			status = "okay";
 			dr_mode = "otg";
+			usb-role-switch;
 			maximum-speed = "high-speed";
+
+			connector {
+				compatible = "gpio-usb-b-connector", "usb-b-connector";
+				label = "USB-C";
+				type = "micro";
+				id-gpios = <&pio 69 0>; /* GPIO_ACTIVE_HIGH */
+				vbus-supply = <&otg_vbus_switch>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&usb_iddig_default>;
+			};
 		};
 
 		t-phy@11f40000 {
@@ -2293,7 +2312,7 @@
 				status = "okay";
 				phandle = <0x1c>;
 
-				usb-otg-vbus-regulator {
+				rt9471_otg_vbus: usb-otg-vbus-regulator {
 					regulator-name = "usb-otg-vbus";
 					regulator-min-microvolt = <0x4a0150>;
 					regulator-max-microvolt = <0x50df20>;
@@ -3025,6 +3044,16 @@
 		nvmem-cells = <&mt6366_e_data>;
 		nvmem-cell-names = "mt6366_e_data";
 		#thermal-sensor-cells = <1>;
+	};
+
+	otg_vbus_switch: regulator-otg-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "otg-vbus-switch";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&pio 26 0>; /* GPIO_ACTIVE_HIGH */
+		enable-active-high;
+		vin-supply = <&rt9471_otg_vbus>;
 	};
 
 	batt_simple: battery {
