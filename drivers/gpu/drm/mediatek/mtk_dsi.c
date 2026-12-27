@@ -32,29 +32,6 @@
 #include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
 
-/*
- * Link rate override for command-mode panels whose rate does not follow from
- * the mode clock (the vendor runs this panel at 1120 Mbit/s per lane).  Same
- * meaning as the "mediatek,data-rate-mbps" device tree property, but usable
- * without rebuilding the DTB.
- */
-static bool cmd_vendor_trigger;
-module_param(cmd_vendor_trigger, bool, 0644);
-MODULE_PARM_DESC(cmd_vendor_trigger, "Use the vendor engine-reset-per-frame trigger sequence (default for direct-link)");
-
-static bool cmd_vendor_trigger_norst;
-module_param(cmd_vendor_trigger_norst, bool, 0644);
-MODULE_PARM_DESC(cmd_vendor_trigger_norst, "Vendor trigger sequence WITHOUT engine reset");
-
-static bool hw_te_mode = true;
-module_param(hw_te_mode, bool, 0644);
-MODULE_PARM_DESC(hw_te_mode, "Use stock Android hardware DSI_TE (CON_CTRL=0x09000000, DSI_FRAME_TRIG=0, DSI TE_RDY IRQ)");
-
-static unsigned int dsi_data_rate_mbps;
-module_param(dsi_data_rate_mbps, uint, 0644);
-MODULE_PARM_DESC(dsi_data_rate_mbps, "Override the DSI link rate in Mbit/s per lane");
-
-
 #define DSI_START		0x00
 
 #define DSI_INTEN		0x08
@@ -869,9 +846,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	 * Allow the device tree to state the rate explicitly, otherwise derive
 	 * it from the mode as before.
 	 */
-	if (dsi_data_rate_mbps)
-		dsi->data_rate = dsi_data_rate_mbps * 1000000ULL;
-	else if (dsi->data_rate_mbps)
+	if (dsi->data_rate_mbps)
 		dsi->data_rate = dsi->data_rate_mbps * 1000000ULL;
 	else
 		dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
@@ -1230,12 +1205,6 @@ bool mtk_dsi_ddp_is_busy(struct device *dev)
 {
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);
 
-	if (dsi->driver_data->poll_cmd_done && hw_te_mode)
-		return !!(readl(dsi->regs + DSI_INTSTA) & DSI_BUSY);
-
-	if (cmd_vendor_trigger || cmd_vendor_trigger_norst)
-		return false;
-
 	return !!(readl(dsi->regs + DSI_INTSTA) & DSI_BUSY);
 }
 
@@ -1250,7 +1219,7 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 	if (!dsi->enabled)
 		return;
 
-	if (dsi->driver_data->poll_cmd_done && hw_te_mode) {
+	if (dsi->driver_data->poll_cmd_done) {
 		if (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY)
 			return;
 		writel(DSI_CMDQ_MEM_START, dsi->regs + dsi->driver_data->reg_cmdq_off);
@@ -1259,53 +1228,12 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 		writel(0, dsi->regs + DSI_START);
 		writel(1, dsi->regs + DSI_START);
 		return;
-	} else if (READ_ONCE(dsi->cmd_te_active)) {
-		WRITE_ONCE(dsi->cmd_te_active, false);
-		dev_info(dev, "hw_te_mode OFF\n");
 	}
 
-	if (!cmd_vendor_trigger && (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY))
+	if (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY)
 		return;
 
-	if (cmd_vendor_trigger) {
-		u32 ctrl = readl(dsi->regs + DSI_CON_CTRL);
-		u32 trig = readl(dsi->regs + DSI_FRAME_TRIG);
-
-		writel(ctrl & ~CON_CTRL_TE_MODE, dsi->regs + DSI_CON_CTRL);
-		writel(trig | FRAME_TRIG_EN, dsi->regs + DSI_FRAME_TRIG);
-
-		writel(0x2c3909, dsi->regs + dsi->driver_data->reg_cmdq_off);
-		writel(1, dsi->regs + DSI_CMDQ_SIZE);
-		writel(1 | CMDQ_SIZE_SEL, dsi->regs + DSI_CMDQ_SIZE);
-
-		mtk_dsi_mask(dsi, DSI_CON_CTRL, DSI_RESET, DSI_RESET);
-		udelay(10);
-		mtk_dsi_mask(dsi, DSI_CON_CTRL, DSI_RESET, 0);
-
-		writel(0, dsi->regs + DSI_START);
-		udelay(10);
-		writel(1, dsi->regs + DSI_START);
-		return;
-	}
-
-	if (cmd_vendor_trigger_norst) {
-		u32 ctrl = readl(dsi->regs + DSI_CON_CTRL);
-		u32 trig = readl(dsi->regs + DSI_FRAME_TRIG);
-
-		writel(ctrl & ~CON_CTRL_TE_MODE, dsi->regs + DSI_CON_CTRL);
-		writel(trig | FRAME_TRIG_EN, dsi->regs + DSI_FRAME_TRIG);
-
-		writel(0x2c3909, dsi->regs + dsi->driver_data->reg_cmdq_off);
-		writel(1, dsi->regs + DSI_CMDQ_SIZE);
-		writel(1 | CMDQ_SIZE_SEL, dsi->regs + DSI_CMDQ_SIZE);
-
-		writel(0, dsi->regs + DSI_START);
-		udelay(10);
-		writel(1, dsi->regs + DSI_START);
-		return;
-	}
-
-	writel(0x2c3909, dsi->regs + dsi->driver_data->reg_cmdq_off);
+	writel(DSI_CMDQ_MEM_START, dsi->regs + dsi->driver_data->reg_cmdq_off);
 	writel(0x8001, dsi->regs + DSI_CMDQ_SIZE);
 
 	if (dsi->driver_data->ext_te) {
@@ -1407,10 +1335,7 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 	dsi->lanes = device->lanes;
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;
-	if (dsi_data_rate_mbps)
-		dsi->data_rate_mbps = dsi_data_rate_mbps;
-	if (!dsi->data_rate_mbps &&
-	    !of_property_read_u32(dev->of_node, "mediatek,data-rate-mbps",
+	if (!of_property_read_u32(dev->of_node, "mediatek,data-rate-mbps",
 				  &dsi->data_rate_mbps))
 		dev_info(dev, "DSI link rate %u Mbit/s (from DT)\n",
 			 dsi->data_rate_mbps);
