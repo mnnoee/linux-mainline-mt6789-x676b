@@ -301,19 +301,20 @@ static int x676b_fgadc_raw_to_ua(struct x676b_fgadc *fg, s16 raw)
  * the direction (1 = discharge) and the register pair holds the
  * magnitude as a 0xfffff complement for discharge.
  */
-static s64 x676b_fgadc_counter_uah(unsigned int lo, unsigned int hi)
+static s64 x676b_fgadc_counter_uah(struct x676b_fgadc *fg,
+				   unsigned int lo, unsigned int hi)
 {
 	u32 raw = (lo >> 11) | ((hi & 0x7fff) << 5);
-	s64 mag;
+	s64 mag, val;
 
 	if (raw == 0 || raw == 0xfffff)
 		return 0;
-	mag = (s64)raw;
-	if (hi & BIT(15)) {
-		mag = 0xfffff - mag;
-		return -mag * unit_fgcar / 1000;
-	}
-	return mag * unit_fgcar / 1000;
+	mag = (hi & BIT(15)) ? (s64)(0xfffff - raw) : (s64)raw;
+	val = mag * unit_fgcar / 1000;	/* nAh -> uAh */
+	if (fg->r_fg_value != DEFAULT_R_FG)
+		val = div_s64(val * DEFAULT_R_FG, fg->r_fg_value);
+	val = div_s64(val * fg->car_tune_value, 1000);
+	return (hi & BIT(15)) ? -val : val;
 }
 
 static int x676b_fgadc_dbg_counters_show(struct seq_file *s, void *unused)
@@ -345,9 +346,9 @@ static int x676b_fgadc_dbg_counters_show(struct seq_file *s, void *unused)
 		return ret;
 
 	seq_printf(s, "car  raw=%04x %04x  %lld uAh\n", c0, c1,
-		   x676b_fgadc_counter_uah(c0, c1));
+		   x676b_fgadc_counter_uah(fg, c0, c1));
 	seq_printf(s, "ncar raw=%04x %04x  %lld uAh\n", n0, n1,
-		   x676b_fgadc_counter_uah(n0, n1));
+		   x676b_fgadc_counter_uah(fg, n0, n1));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(x676b_fgadc_dbg_counters);
@@ -456,21 +457,7 @@ static int x676b_fgadc_do_counter(struct x676b_fgadc *fg, s64 *uah)
 
 static int x676b_fgadc_do_voltage(struct x676b_fgadc *fg, int *uv)
 {
-	int i, regv, ret;
-	long long val;
-
-	for (i = 0; i < 6; i++) {
-		ret = regmap_read(fg->regmap, X676B_FGADC_NAG, &regv);
-		if (ret)
-			return ret;
-		if (regv & BIT(15))
-			break;
-		msleep(30);
-	}
-	regv &= GENMASK(14, 0);
-	val = (long long)regv * 5400000 / 32768;
-	*uv = (int)val;
-	return 0;
+	return mt6358_battery_read_voltage_uv(uv);
 }
 
 int x676b_fgadc_read_current_ua(int *ua)
