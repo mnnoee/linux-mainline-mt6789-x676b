@@ -784,10 +784,6 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 
 	mtk_dsi_enable(dsi);
 
-	if (dsi->driver_data->poll_cmd_done)
-		mtk_dsi_mask(dsi, DSI_CON_CTRL, CON_CTRL_TE_MODE,
-			     CON_CTRL_TE_MODE);
-
 	if (dsi->driver_data->has_shadow_ctl)
 		writel(FORCE_COMMIT | BYPASS_SHADOW,
 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
@@ -843,10 +839,7 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	 */
 	mtk_dsi_stop(dsi);
 
-	if (readl(dsi->regs + DSI_MODE_CTRL) & MODE)
-		mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
-	else
-		mtk_dsi_set_cmd_mode(dsi);
+	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
 	mtk_dsi_reset_engine(dsi);
 	mtk_dsi_lane0_ulp_mode_enter(dsi);
 	mtk_dsi_clk_ulp_mode_enter(dsi);
@@ -1263,10 +1256,11 @@ static void mtk_dsi_cmdq(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg)
 			     tx_buf[i] << (((i + cmdq_off) & 3U) * 8U));
 
 	mtk_dsi_mask(dsi, reg_cmdq_off, cmdq_mask, reg_val);
-	if (dsi->driver_data->cmdq_long_packet_ctl)
-		writel(cmdq_size | CMDQ_SIZE_SEL, dsi->regs + DSI_CMDQ_SIZE);
-	else
-		mtk_dsi_mask(dsi, DSI_CMDQ_SIZE, CMDQ_SIZE, cmdq_size);
+	mtk_dsi_mask(dsi, DSI_CMDQ_SIZE, CMDQ_SIZE, cmdq_size);
+	if (dsi->driver_data->cmdq_long_packet_ctl) {
+		/* Disable setting cmdq_size automatically for long packets */
+		mtk_dsi_mask(dsi, DSI_CMDQ_SIZE, CMDQ_SIZE_SEL, CMDQ_SIZE_SEL);
+	}
 }
 
 static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
@@ -1285,10 +1279,8 @@ static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 	 */
 	if (dsi->driver_data->poll_cmd_done) {
 		if (readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
-				       !(val & DSI_BUSY), 10, 2000000)) {
-			mtk_dsi_reset_engine(dsi);
+				       !(val & DSI_BUSY), 10, 2000000))
 			return -ETIME;
-		}
 		return 0;
 	}
 
@@ -1322,9 +1314,6 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 		irq_flag |= LPRX_RD_RDY_INT_FLAG;
 
 	mtk_dsi_lane_ready(dsi);
-
-	if (dsi->driver_data->poll_cmd_done && (msg->flags & MIPI_DSI_MSG_USE_LPM))
-		mtk_dsi_clk_hs_mode(dsi, 0);
 
 	ret = mtk_dsi_host_send_cmd(dsi, msg, irq_flag);
 	if (ret)
