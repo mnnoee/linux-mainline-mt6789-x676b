@@ -56,6 +56,19 @@
 #define X676B_FGADC_CUR_CON0		0x0d8a
 #define X676B_FGADC_NAG			0x10d0
 
+#define MT6358_NAG_CTRL			0x1248
+#define MT6358_NAG_EN			BIT(0)
+#define MT6358_NAG_VBAT1_SEL		BIT(2)
+#define MT6358_NAG_PRD_SHIFT		3
+#define MT6358_NAG_PRD_MASK		GENMASK(9, 3)
+#define MT6358_NAG_PERIOD		5
+#define MT6358_NAG_VALID		BIT(15)
+#define MT6358_NAG_VAL_MASK		GENMASK(14, 0)
+/* raw * 1800 (VREF, mV) * 3 / 32768 -> mV */
+#define MT6358_NAG_SCALE_NUM		(1800ULL * 3)
+#define MT6358_NAG_SCALE_DEN		32768
+#define MT6358_NAG_RETRIES		8
+
 /* Boot-state configuration captured on X676B (mt6358-gauge.c). */
 #define X676B_FGADC_CON0_BOOT		0x2329
 /* CON0 after reset release: bit9 reads back 0, counters work (Stage 4). */
@@ -455,9 +468,91 @@ static int x676b_fgadc_do_counter(struct x676b_fgadc *fg, s64 *uah)
 	return ret;
 }
 
+static int x676b_fgadc_read_nag_mv(struct x676b_fgadc *fg, int *mv)
+{
+	unsigned int val;
+	u64 scaled;
+	int i, ret;
+
+	mutex_lock(&fg->lock);
+	/*
+	 * Toggle NAG_EN so the latched ADC_OUT_NAG sample is refreshed.
+	 * regmap_update_bits() skips writes when bits already match, which
+	 * left the old battery's voltage latched across a hot swap.
+	 */
+	ret = regmap_update_bits(fg->regmap, MT6358_NAG_CTRL,
+				 MT6358_NAG_PRD_MASK | MT6358_NAG_VBAT1_SEL |
+				 MT6358_NAG_EN, 0);
+	if (ret)
+		goto out;
+	usleep_range(1000, 2000);
+
+	ret = regmap_update_bits(fg->regmap, MT6358_NAG_CTRL,
+				 MT6358_NAG_PRD_MASK | MT6358_NAG_VBAT1_SEL |
+				 MT6358_NAG_EN,
+				 (MT6358_NAG_PERIOD << MT6358_NAG_PRD_SHIFT) |
+				 MT6358_NAG_EN);
+	if (ret)
+		goto out;
+
+	for (i = 0; i < MT6358_NAG_RETRIES; i++) {
+		ret = regmap_read(fg->regmap, X676B_FGADC_NAG, &val);
+		if (ret)
+			goto out;
+		if (val & MT6358_NAG_VALID) {
+			scaled = (u64)(val & MT6358_NAG_VAL_MASK) *
+				 MT6358_NAG_SCALE_NUM;
+			*mv = DIV_ROUND_CLOSEST_ULL(scaled,
+						    MT6358_NAG_SCALE_DEN);
+			ret = 0;
+			goto out;
+		}
+		usleep_range(20000, 30000);
+	}
+	ret = -ETIMEDOUT;
+out:
+	mutex_unlock(&fg->lock);
+	return ret;
+}
+
+int mt6358_battery_read_voltage_uv(int *uv)
+{
+	struct x676b_fgadc *fg = READ_ONCE(x676b_fgadc_instance);
+	int mv, ret;
+
+	if (!fg)
+		return -ENODEV;
+	ret = x676b_fgadc_read_nag_mv(fg, &mv);
+	if (!ret)
+		*uv = mv * 1000;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6358_battery_read_voltage_uv);
+
+struct regmap *mt6358_battery_get_regmap(void)
+{
+	struct x676b_fgadc *fg = READ_ONCE(x676b_fgadc_instance);
+
+	return fg ? fg->regmap : NULL;
+}
+EXPORT_SYMBOL_GPL(mt6358_battery_get_regmap);
+
+struct device *mt6358_battery_get_device(void)
+{
+	struct x676b_fgadc *fg = READ_ONCE(x676b_fgadc_instance);
+
+	return fg ? fg->dev : NULL;
+}
+EXPORT_SYMBOL_GPL(mt6358_battery_get_device);
+
 static int x676b_fgadc_do_voltage(struct x676b_fgadc *fg, int *uv)
 {
-	return mt6358_battery_read_voltage_uv(uv);
+	int mv, ret;
+
+	ret = x676b_fgadc_read_nag_mv(fg, &mv);
+	if (!ret)
+		*uv = mv * 1000;
+	return ret;
 }
 
 int x676b_fgadc_read_current_ua(int *ua)
