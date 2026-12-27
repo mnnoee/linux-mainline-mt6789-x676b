@@ -35,6 +35,13 @@ int hl7138_read_vbat_uv(int *uv);
 int hl7138_read_tdie_c(int *temp_c);
 int hl7138_read_fault(bool *fault);
 
+/* RT9471 PE2.0 / QC2.0 control API (regmap + IRQ completion). */
+int rt9471_pe20_set_voltage(struct device *dev, unsigned int target_mv);
+int rt9471_pe20_release(struct device *dev);
+int rt9471_qc20_set_voltage(struct device *dev, unsigned int mv);
+int rt9471_qc20_park(struct device *dev);
+int rt9471_qc20_dp0p6(struct device *dev, bool enable);
+
 /*
  * Optional provider registered by x676b_battery_algo.  The registration
  * point lives in x676b_fc and uses a callback instead of exported algo

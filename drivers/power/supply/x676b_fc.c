@@ -96,7 +96,6 @@ struct x676b_fc {
 	int pe_vbus_uv;
 	int pe_last_error;
 	struct dentry *debugfs;
-	struct i2c_adapter *adap;
 	struct gpio_desc *qc_dp;
 	struct power_supply *batt_psy;
 	struct power_supply_battery_info *batt_info;
@@ -504,38 +503,8 @@ DEFINE_SHOW_ATTRIBUTE(x676b_safety);
 
 
 #define X676B_QC_DP_GPIO 49
-#define X676B_QC_RT9471_ADDR 0x53
-
-/* RT9471 MTK Pump Express 2.0 (datasheet DS9471D-04, 0x0D/0x22). */
-#define X676B_PE_RT9471_REG_PUMP_EXP	0x0d
-#define X676B_PE_RT9471_REG_IRQ2	0x22
-#define X676B_PE_EN			BIT(7)
-#define X676B_PE_SEL			BIT(6)
-#define X676B_PE20_CODE_MASK		0x1f
-#define X676B_PE_FL_PE_DONE		BIT(3)
-#define X676B_PE_DONE_TIMEOUT_MS	3000
-#define X676B_PE_POLL_MS		20
 /* Allow cable/load IR drop seen at 1-2 A: 5.5V->~5.3V, 9V->~8.95V. */
 #define X676B_PE_TOLERANCE_UV		300000
-
-static int x676b_qc_wr(struct x676b_fc *fc, u8 reg, u8 val)
-{
-	u8 b[2] = { reg, val };
-	struct i2c_msg m = { .addr = X676B_QC_RT9471_ADDR, .flags = 0,
-			     .len = 2, .buf = b };
-
-	return i2c_transfer(fc->adap, &m, 1) == 1 ? 0 : -EIO;
-}
-
-static int x676b_qc_rd(struct x676b_fc *fc, u8 reg, u8 *val)
-{
-	struct i2c_msg m[2] = {
-		{ .addr = X676B_QC_RT9471_ADDR, .flags = 0, .len = 1, .buf = &reg },
-		{ .addr = X676B_QC_RT9471_ADDR, .flags = I2C_M_RD, .len = 1, .buf = val },
-	};
-
-	return i2c_transfer(fc->adap, m, 2) == 2 ? 0 : -EIO;
-}
 
 static int x676b_qc_dp30(struct x676b_fc *fc, bool en)
 {
@@ -549,17 +518,13 @@ static void x676b_qc_park_locked(struct x676b_fc *fc)
 {
 	if (fc->qc_dp)
 		gpiod_set_value_cansleep(fc->qc_dp, 0);
-	x676b_qc_wr(fc, 0x4e, 0x00);
-	x676b_qc_wr(fc, 0x4f, 0x00);
-	x676b_qc_wr(fc, 0xa0, 0x00);
-	x676b_qc_wr(fc, 0xa1, 0x00);
+	rt9471_qc20_park(NULL);
 }
 
 /* Sequences per tc_rt9471.c (Transsion, GPL-2.0-only). */
 static int __x676b_qc_set_locked(struct x676b_fc *fc, int mv)
 {
-	u8 dpdm;
-	int ret = 0;
+	int ret;
 
 	if (fc->proto == X676B_IO_PE)
 		return -EBUSY;
@@ -573,41 +538,11 @@ static int __x676b_qc_set_locked(struct x676b_fc *fc, int mv)
 		return -ENODEV;
 
 	gpiod_set_value_cansleep(fc->qc_dp, 0);
-
-	/* hidden mode unlock */
-	x676b_qc_wr(fc, 0xa0, 0x69);
-	x676b_qc_wr(fc, 0xa1, 0x96);
-	x676b_qc_wr(fc, 0x4f, 0x01);
-	x676b_qc_wr(fc, 0x4e, 0x00);
-	if (x676b_qc_rd(fc, 0x0e, &dpdm) == 0)
-		x676b_qc_wr(fc, 0x0e, dpdm & ~0x01);
-
-	switch (mv) {
-	case 5000:
-		if (x676b_qc_rd(fc, 0x0e, &dpdm) == 0)
-			x676b_qc_wr(fc, 0x0e, dpdm | 0x01);
-		break;
-	case 9000:
-		x676b_qc_wr(fc, 0x4e, 0x60);
-		gpiod_set_value_cansleep(fc->qc_dp, 1);
-		break;
-	case 12000:
-		if (x676b_qc_rd(fc, 0x0e, &dpdm) == 0)
-			x676b_qc_wr(fc, 0x0e, dpdm | 0x01);
-		x676b_qc_wr(fc, 0x4e, 0x60);
-		break;
-	default:
-		gpiod_set_value_cansleep(fc->qc_dp, 0);
-		ret = -EINVAL;
-		break;
-	}
-	if (ret) {
-		x676b_qc_wr(fc, 0xa0, 0x00);
-		x676b_qc_wr(fc, 0xa1, 0x00);
+	ret = rt9471_qc20_set_voltage(NULL, mv);
+	if (ret)
 		return ret;
-	}
-	x676b_qc_wr(fc, 0xa0, 0x00);
-	x676b_qc_wr(fc, 0xa1, 0x00);
+	if (mv == 9000)
+		x676b_qc_dp30(fc, true);
 	msleep(1300);
 	/* A 5 V request is the neutral state, not HV ownership. */
 	fc->proto = (mv == 5000) ? X676B_IO_NONE : X676B_IO_QC;
@@ -1088,8 +1023,7 @@ static void x676b_cc_work(struct work_struct *work)
 
 /*
  * The charger power supply is named "rt9471-<bus>-<addr>" by the RT9471
- * driver.  The charger sits on i2c5 at 0x53 on this board; keep a plain
- * "rt9471" fallback in case the naming changes.
+ * driver.  Keep a plain "rt9471" fallback in case the naming changes.
  */
 static struct power_supply *x676b_charger_psy(struct x676b_fc *fc)
 {
@@ -1280,19 +1214,16 @@ static bool x676b_qc_available(struct x676b_fc *fc)
  */
 static void __x676b_qc_force_5v_locked(struct x676b_fc *fc)
 {
-	u8 dpdm;
-
-	if (!fc->adap || !fc->qc_dp)
+	if (!fc->qc_dp)
 		return;
 	x676b_qc_park_locked(fc);
-	if (x676b_qc_rd(fc, 0x0e, &dpdm) == 0)
-		x676b_qc_wr(fc, 0x0e, dpdm | 0x01);
+	rt9471_qc20_dp0p6(NULL, true);
 	fc->proto = X676B_IO_NONE;
 }
 
 static void x676b_qc_force_5v(struct x676b_fc *fc)
 {
-	if (!fc->adap || !fc->qc_dp)
+	if (!fc->qc_dp)
 		return;
 	mutex_lock(&fc->proto_lock);
 	if (fc->proto != X676B_IO_PE)
@@ -1313,11 +1244,10 @@ static void x676b_proto_release(struct x676b_fc *fc)
 {
 	mutex_lock(&fc->proto_lock);
 	if (fc->proto == X676B_IO_PE) {
-		if (fc->adap)
-			x676b_qc_wr(fc, X676B_PE_RT9471_REG_PUMP_EXP, 0x00);
+		rt9471_pe20_release(NULL);
 		fc->pe_target_mv = 0;
 		fc->pe_vbus_uv = -1;
-	} else if (fc->proto == X676B_IO_QC && fc->adap) {
+	} else if (fc->proto == X676B_IO_QC) {
 		x676b_qc_park_locked(fc);
 	}
 	fc->proto = X676B_IO_NONE;
@@ -1822,7 +1752,6 @@ static const struct power_supply_desc x676b_batt_desc = {
 
 static int x676b_qc_regs(struct x676b_fc *fc, unsigned int mv)
 {
-	u8 dpdm;
 	int ret = 0;
 
 	x676b_update(fc);
@@ -1833,8 +1762,7 @@ static int x676b_qc_regs(struct x676b_fc *fc, unsigned int mv)
 	}
 	if (mv == 0) {
 		x676b_qc_park_locked(fc);
-		if (x676b_qc_rd(fc, 0x0e, &dpdm) == 0)
-			x676b_qc_wr(fc, 0x0e, dpdm & ~0x01);
+		rt9471_qc20_dp0p6(NULL, false);
 		fc->proto = X676B_IO_NONE;
 		goto out;
 	}
@@ -1852,31 +1780,9 @@ static int x676b_qc_regs(struct x676b_fc *fc, unsigned int mv)
 		goto out;
 	}
 
-	x676b_qc_wr(fc, 0xa0, 0x69);
-	x676b_qc_wr(fc, 0xa1, 0x96);
-	x676b_qc_wr(fc, 0x4f, 0x01);
-	x676b_qc_wr(fc, 0x4e, 0x00);
-	if (x676b_qc_rd(fc, 0x0e, &dpdm) == 0)
-		x676b_qc_wr(fc, 0x0e, dpdm & ~0x01);
-
-	switch (mv) {
-	case 5000:
-		if (x676b_qc_rd(fc, 0x0e, &dpdm) == 0)
-			x676b_qc_wr(fc, 0x0e, dpdm | 0x01);
-		break;
-	case 9000:
-		x676b_qc_wr(fc, 0x4e, 0x60);
-		break;
-	case 12000:
-		if (x676b_qc_rd(fc, 0x0e, &dpdm) == 0)
-			x676b_qc_wr(fc, 0x0e, dpdm | 0x01);
-		x676b_qc_wr(fc, 0x4e, 0x60);
-		break;
-	default:
-		x676b_qc_dp30(fc, false);
-		ret = -EINVAL;
+	ret = rt9471_qc20_set_voltage(NULL, mv);
+	if (ret)
 		goto out;
-	}
 	msleep(1300);
 	fc->proto = X676B_IO_QC;
 out:
@@ -2048,23 +1954,13 @@ static const char *x676b_proto_name(enum x676b_io_proto p)
 	}
 }
 
-static int x676b_pe_code_for_mv(unsigned int mv)
-{
-	switch (mv) {
-	case 5500: return 0;	/* PE20_CODE 0: 5.5 V */
-	case 8500: return 6;	/* PE20_CODE 6: 8.5 V */
-	case 9000: return 7;	/* PE20_CODE 7: 9.0 V */
-	default: return -EINVAL;
-	}
-}
-
 static int x676b_pe_release(struct x676b_fc *fc)
 {
 	int ret = 0;
 
 	mutex_lock(&fc->proto_lock);
 	if (fc->proto == X676B_IO_PE) {
-		ret = x676b_qc_wr(fc, X676B_PE_RT9471_REG_PUMP_EXP, 0x00);
+		ret = rt9471_pe20_release(NULL);
 		if (!ret) {
 			fc->proto = X676B_IO_NONE;
 			fc->pe_target_mv = 0;
@@ -2077,16 +1973,7 @@ static int x676b_pe_release(struct x676b_fc *fc)
 static int x676b_pe_request_voltage_locked(struct x676b_fc *fc,
 					   unsigned int target_mv)
 {
-	u8 irq2 = 0;
-	int code, ret, vbus;
-	unsigned long timeout;
-	bool done = false;
-
-	code = x676b_pe_code_for_mv(target_mv);
-	if (code < 0)
-		return -EINVAL;
-	if (!fc->adap)
-		return -ENODEV;
+	int ret, vbus;
 
 	fc->pe_target_mv = target_mv;
 	fc->pe_vbus_uv = -1;
@@ -2100,38 +1987,12 @@ static int x676b_pe_request_voltage_locked(struct x676b_fc *fc,
 
 	/* Never leave any QC DPDM state active while PE2.0 runs. */
 	x676b_qc_park_locked(fc);
-	fc->proto = X676B_IO_NONE;
-
-	/* Read-clear any stale FL_PE_DONE; keep PE_SEL/code for retargeting. */
-	if (x676b_qc_rd(fc, X676B_PE_RT9471_REG_IRQ2, &irq2)) {
-		ret = -EIO;
-		goto fail;
-	}
-
 	fc->proto = X676B_IO_PE;
 
-	/* PE_SEL=1 (PE2.0), code, then PE_EN=1 starts the pattern. */
-	ret = x676b_qc_wr(fc, X676B_PE_RT9471_REG_PUMP_EXP,
-			  X676B_PE_EN | X676B_PE_SEL | (u8)code);
-	if (ret)
-		goto fail;
-
-	timeout = jiffies + msecs_to_jiffies(X676B_PE_DONE_TIMEOUT_MS);
-	while (time_before(jiffies, timeout)) {
-		msleep(X676B_PE_POLL_MS);
-		ret = x676b_qc_rd(fc, X676B_PE_RT9471_REG_IRQ2, &irq2);
-		if (ret)
-			continue;
-		if (irq2 & X676B_PE_FL_PE_DONE) {
-			done = true;
-			break;
-		}
-	}
-	if (!done) {
-		ret = -ETIMEDOUT;
-		dev_warn(fc->dev,
-			 "PE2.0 %u mV: FL_PE_DONE timeout (%u ms)\n",
-			 target_mv, X676B_PE_DONE_TIMEOUT_MS);
+	ret = rt9471_pe20_set_voltage(NULL, target_mv);
+	if (ret) {
+		dev_warn(fc->dev, "PE2.0 %u mV: request failed %d\n",
+			 target_mv, ret);
 		goto fail;
 	}
 
@@ -2159,7 +2020,7 @@ static int x676b_pe_request_voltage_locked(struct x676b_fc *fc,
 
 fail:
 	if (fc->proto == X676B_IO_PE) {
-		x676b_qc_wr(fc, X676B_PE_RT9471_REG_PUMP_EXP, 0x00);
+		rt9471_pe20_release(NULL);
 		fc->proto = X676B_IO_NONE;
 		fc->pe_target_mv = 0;
 	}
@@ -2259,8 +2120,7 @@ x676b_auto_negotiate_locked(struct x676b_fc *fc, int *vbus_uv,
 
 	/* Step 3: clean fallback to 5 V DCP. */
 	if (fc->proto == X676B_IO_PE) {
-		if (fc->adap)
-			x676b_qc_wr(fc, X676B_PE_RT9471_REG_PUMP_EXP, 0x00);
+		rt9471_pe20_release(NULL);
 		fc->proto = X676B_IO_NONE;
 		fc->pe_target_mv = 0;
 		fc->pe_vbus_uv = -1;
@@ -2346,12 +2206,12 @@ static const struct file_operations x676b_pe_fops = {
 static int x676b_power_cut_show(struct seq_file *s, void *unused)
 {
 	struct x676b_fc *fc = s->private;
-	u8 val = 0;
-	int ret = x676b_qc_rd(fc, 0x02, &val);
+	bool online = false;
+	int ret = x676b_charger_online(fc, &online);
 
 	if (ret)
 		return ret;
-	seq_printf(s, "hz=%d\n", !!(val & BIT(5)));
+	seq_printf(s, "hz=%d\n", !online);
 	return 0;
 }
 
@@ -2362,11 +2222,8 @@ static ssize_t x676b_power_cut_write(struct file *file,
 	struct seq_file *s = file->private_data;
 	struct x676b_fc *fc = s->private;
 	char kbuf[8];
-	u8 val;
 	int on, ret;
 
-	if (!fc->adap)
-		return -ENODEV;
 	if (len >= sizeof(kbuf))
 		return -EINVAL;
 	if (copy_from_user(kbuf, buf, len))
@@ -2374,11 +2231,8 @@ static ssize_t x676b_power_cut_write(struct file *file,
 	kbuf[len] = '\0';
 	if (kstrtoint(kbuf, 10, &on) || (on != 0 && on != 1))
 		return -EINVAL;
-	ret = x676b_qc_rd(fc, 0x02, &val);
-	if (ret)
-		return ret;
-	val = on ? (val | BIT(5)) : (val & ~BIT(5));
-	ret = x676b_qc_wr(fc, 0x02, val);
+	/* POWER_SUPPLY_PROP_ONLINE on rt9471 toggles HZ (!val). */
+	ret = x676b_set_charger_prop(fc, POWER_SUPPLY_PROP_ONLINE, !on);
 	return ret < 0 ? ret : len;
 }
 
@@ -2438,8 +2292,7 @@ static ssize_t x676b_qc_write(struct file *file, const char __user *buf,
 		if (fc->proto == X676B_IO_PE) {
 			ret = -EBUSY;
 		} else {
-			x676b_qc_wr(fc, 0x4e, 0x00);
-			x676b_qc_wr(fc, 0x4f, 0x00);
+			rt9471_qc20_park(NULL);
 			x676b_qc_dp30(fc, false);
 			fc->proto = X676B_IO_NONE;
 		}
@@ -2515,10 +2368,6 @@ static int x676b_fc_probe(struct platform_device *pdev)
 		fc->qc_dp = NULL;
 	}
 
-	fc->adap = i2c_get_adapter(5);
-	if (!fc->adap)
-		dev_warn(&pdev->dev, "i2c-5 not found, QC disabled\n");
-
 	fc->debugfs = debugfs_create_dir("x676b_fc", NULL);
 	if (!IS_ERR_OR_NULL(fc->debugfs)) {
 		debugfs_create_file("safety", 0444, fc->debugfs, fc,
@@ -2590,8 +2439,6 @@ static void x676b_fc_remove(struct platform_device *pdev)
 	x676b_policy_apply_limits(fc, X676B_SAFE_ICHG_UA,
 				  X676B_5V_AICR_UA, X676B_5V_MIVR_UV);
 	debugfs_remove_recursive(fc->debugfs);
-	if (fc->adap)
-		i2c_put_adapter(fc->adap);
 }
 
 static const struct of_device_id x676b_fc_of_match[] = {

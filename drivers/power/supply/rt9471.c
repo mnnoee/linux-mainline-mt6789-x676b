@@ -8,7 +8,9 @@
 
 #include <linux/bits.h>
 #include <linux/gpio/consumer.h>
+#include <linux/completion.h>
 #include <linux/i2c.h>
+#include "x676b_battery_api.h"
 #include <linux/interrupt.h>
 #include <linux/kstrtox.h>
 #include <linux/linear_range.h>
@@ -160,6 +162,8 @@ struct rt9471_chip {
 	struct power_supply *psy;
 	struct power_supply_desc psy_desc;
 	struct mutex var_lock;
+	struct mutex pe_lock;
+	struct completion pe_done;
 	enum power_supply_usb_type psy_usb_type;
 	int psy_usb_curr;
 };
@@ -598,6 +602,153 @@ static irqreturn_t rt9471_otg_fault_handler(int irqno, void *devid)
 	return IRQ_HANDLED;
 }
 
+static irqreturn_t rt9471_pe_done_handler(int irqno, void *devid)
+{
+	struct rt9471_chip *chip = devid;
+
+	complete(&chip->pe_done);
+
+	return IRQ_HANDLED;
+}
+
+static struct rt9471_chip *rt9471_instance;
+
+static struct rt9471_chip *rt9471_get_chip(struct device *dev)
+{
+	if (dev)
+		return dev_get_drvdata(dev);
+	return READ_ONCE(rt9471_instance);
+}
+
+static int rt9471_pe20_code_for_mv(unsigned int target_mv)
+{
+	switch (target_mv) {
+	case 5500: return 0;
+	case 6000: return 1;
+	case 6500: return 2;
+	case 7000: return 3;
+	case 7500: return 4;
+	case 8000: return 5;
+	case 8500: return 6;
+	case 9000: return 7;
+	default: return -EINVAL;
+	}
+}
+
+int rt9471_pe20_set_voltage(struct device *dev, unsigned int target_mv)
+{
+	struct rt9471_chip *chip = rt9471_get_chip(dev);
+	int code, ret;
+	unsigned long rem;
+
+	if (!chip)
+		return -ENODEV;
+	code = rt9471_pe20_code_for_mv(target_mv);
+	if (code < 0)
+		return code;
+
+	mutex_lock(&chip->pe_lock);
+	reinit_completion(&chip->pe_done);
+	/* PE_EN (BIT 7) | PE_SEL (BIT 6 = PE2.0) | voltage code */
+	ret = regmap_write(chip->regmap, RT9471_REG_PUMP_EXP,
+			   BIT(7) | BIT(6) | (u8)code);
+	if (ret) {
+		mutex_unlock(&chip->pe_lock);
+		return ret;
+	}
+	rem = wait_for_completion_timeout(&chip->pe_done,
+					  msecs_to_jiffies(2500));
+	mutex_unlock(&chip->pe_lock);
+	return rem ? 0 : -ETIMEDOUT;
+}
+EXPORT_SYMBOL_GPL(rt9471_pe20_set_voltage);
+
+int rt9471_pe20_release(struct device *dev)
+{
+	struct rt9471_chip *chip = rt9471_get_chip(dev);
+
+	if (!chip)
+		return -ENODEV;
+	return regmap_write(chip->regmap, RT9471_REG_PUMP_EXP, 0x00);
+}
+EXPORT_SYMBOL_GPL(rt9471_pe20_release);
+
+int rt9471_qc20_dp0p6(struct device *dev, bool enable)
+{
+	struct rt9471_chip *chip = rt9471_get_chip(dev);
+
+	if (!chip)
+		return -ENODEV;
+	return regmap_update_bits(chip->regmap, RT9471_REG_DPDMDET, 0x01,
+				  enable ? 0x01 : 0x00);
+}
+EXPORT_SYMBOL_GPL(rt9471_qc20_dp0p6);
+
+int rt9471_qc20_park(struct device *dev)
+{
+	struct rt9471_chip *chip = rt9471_get_chip(dev);
+
+	if (!chip)
+		return -ENODEV;
+	regmap_write(chip->regmap, 0x4e, 0x00);
+	regmap_write(chip->regmap, 0x4f, 0x00);
+	regmap_write(chip->regmap, 0xa0, 0x00);
+	regmap_write(chip->regmap, 0xa1, 0x00);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(rt9471_qc20_park);
+
+int rt9471_qc20_set_voltage(struct device *dev, unsigned int mv)
+{
+	struct rt9471_chip *chip = rt9471_get_chip(dev);
+	int ret = 0;
+
+	if (!chip)
+		return -ENODEV;
+
+	mutex_lock(&chip->pe_lock);
+	if (mv == 0) {
+		regmap_write(chip->regmap, 0x4e, 0x00);
+		regmap_write(chip->regmap, 0x4f, 0x00);
+		regmap_update_bits(chip->regmap, RT9471_REG_DPDMDET, 0x01, 0x00);
+		regmap_write(chip->regmap, 0xa0, 0x00);
+		regmap_write(chip->regmap, 0xa1, 0x00);
+		mutex_unlock(&chip->pe_lock);
+		return 0;
+	}
+
+	/* Unlock hidden mode, clear DPDM overrides, then apply QC2.0 target. */
+	regmap_write(chip->regmap, 0xa0, 0x69);
+	regmap_write(chip->regmap, 0xa1, 0x96);
+	regmap_write(chip->regmap, 0x4f, 0x01);
+	regmap_write(chip->regmap, 0x4e, 0x00);
+	regmap_update_bits(chip->regmap, RT9471_REG_DPDMDET, 0x01, 0x00);
+
+	switch (mv) {
+	case 5000:
+		ret = regmap_update_bits(chip->regmap, RT9471_REG_DPDMDET,
+					 0x01, 0x01);
+		break;
+	case 9000:
+		ret = regmap_write(chip->regmap, 0x4e, 0x60);
+		break;
+	case 12000:
+		regmap_update_bits(chip->regmap, RT9471_REG_DPDMDET, 0x01, 0x01);
+		ret = regmap_write(chip->regmap, 0x4e, 0x60);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+
+	/* Always close hidden mode. */
+	regmap_write(chip->regmap, 0xa0, 0x00);
+	regmap_write(chip->regmap, 0xa1, 0x00);
+	mutex_unlock(&chip->pe_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rt9471_qc20_set_voltage);
+
 #define RT9471_IRQ_DESC(_name, _hwirq) \
 { \
 	.name = #_name, \
@@ -618,6 +769,7 @@ static int rt9471_register_interrupts(struct rt9471_chip *chip)
 		RT9471_IRQ_DESC(bc12_done, RT9471_IRQ_BC12_DONE),
 		RT9471_IRQ_DESC(wdt, RT9471_IRQ_WDT),
 		RT9471_IRQ_DESC(otg_fault, RT9471_IRQ_OTG_FAULT),
+		RT9471_IRQ_DESC(pe_done, RT9471_IRQ_PE_DONE),
 	}, *curr;
 	int i, virq, ret;
 
@@ -952,7 +1104,15 @@ static int rt9471_probe(struct i2c_client *i2c)
 		return ret;
 
 	/* After IRQs are all initialized, enable port detection by default */
+	mutex_init(&chip->pe_lock);
+	init_completion(&chip->pe_done);
+	WRITE_ONCE(rt9471_instance, chip);
 	return regmap_field_write(chip->rm_fields[F_BC12_EN], 1);
+}
+
+static void rt9471_remove(struct i2c_client *i2c)
+{
+	WRITE_ONCE(rt9471_instance, NULL);
 }
 
 static void rt9471_shutdown(struct i2c_client *i2c)
@@ -978,6 +1138,7 @@ static struct i2c_driver rt9471_driver = {
 		.of_match_table = rt9471_of_device_id,
 	},
 	.probe = rt9471_probe,
+	.remove = rt9471_remove,
 	.shutdown = rt9471_shutdown,
 };
 module_i2c_driver(rt9471_driver);
