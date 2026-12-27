@@ -140,11 +140,8 @@ static int mt6789_spk_amp_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_card *card = snd_soc_dapm_to_card(w->dapm);
 	struct mt6789_mt6366_priv *priv = snd_soc_card_get_drvdata(card);
-	int ret;
 
-	ret = mt6789_amp_gpio_event(priv ? priv->ext_amp_gpio : NULL, 6, event);
-	if (ret)
-		return ret;
+	/* Bottom main speaker uses GPIO 153 (fs1559-dual-speaker-gpios) */
 	return mt6789_amp_gpio_event(priv ? priv->dual_amp_gpio : NULL, 6, event);
 }
 
@@ -153,13 +150,9 @@ static int mt6789_rcv_amp_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_card *card = snd_soc_dapm_to_card(w->dapm);
 	struct mt6789_mt6366_priv *priv = snd_soc_card_get_drvdata(card);
-	int ret;
 
-	ret = mt6789_amp_gpio_event(priv ? priv->ext_amp_gpio : NULL,
-				    priv ? priv->rcv_amp_pulses : 1, event);
-	if (ret)
-		return ret;
-	return mt6789_amp_gpio_event(priv ? priv->dual_amp_gpio : NULL,
+	/* Top earpiece speaker uses GPIO 150 (fs1559-extamp-gpios) */
+	return mt6789_amp_gpio_event(priv ? priv->ext_amp_gpio : NULL,
 				     priv ? priv->rcv_amp_pulses : 1, event);
 }
 
