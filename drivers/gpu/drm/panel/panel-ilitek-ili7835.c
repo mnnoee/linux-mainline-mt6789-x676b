@@ -143,15 +143,8 @@ static int ili7835_prepare(struct drm_panel *panel)
 
 static int ili7835_disable(struct drm_panel *panel)
 {
-	struct ili7835_panel *ctx = to_ili7835_panel(panel);
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-
-	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 10);
-	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 120);
-
-	return dsi_ctx.accum_err;
+	/* Stock lcm_disable() sends no DCS commands; power-down runs in unprepare. */
+	return 0;
 }
 
 static int ili7835_unprepare(struct drm_panel *panel)
@@ -159,13 +152,17 @@ static int ili7835_unprepare(struct drm_panel *panel)
 	struct ili7835_panel *ctx = to_ili7835_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	/* The panel is already off/sleeping here; bias off and park reset. */
+	/* Match stock lcm_unprepare(): page 0, off, sleep, page 6, c5 55, bias=0. */
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xff, 0x78, 0x35, 0x00);
+	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, 10);
+	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, 120);
 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xff, 0x78, 0x35, 0x06);
 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc5, 0x55);
 	mipi_dsi_msleep(&dsi_ctx, 50);
 
 	gpiod_set_value_cansleep(ctx->bias_gpio, 0);
-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 
 	ctx->prepared = false;
 
