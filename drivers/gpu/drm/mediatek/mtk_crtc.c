@@ -1569,6 +1569,10 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 	}
 
 	drm_crtc_vblank_on(crtc);
+	mtk_crtc->cmd_armed = false;
+	mtk_crtc->cmd_pending_addr = 0;
+	mtk_crtc->cmd_prog_addr = 0;
+	mtk_crtc->cmd_fb_addr = 0;
 	mtk_crtc->enabled = true;
 	if (cmd_tick)
 		/* Let the panel init and DPHY settle before the first
@@ -1631,6 +1635,15 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_crtc_vblank_off(crtc);
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
 	mtk_ddp_comp_power_off(comp);
+
+	mtk_crtc->cmd_armed = false;
+	mtk_crtc->cmd_pending_addr = 0;
+	mtk_crtc->cmd_prog_addr = 0;
+	mtk_crtc->cmd_fb_addr = 0;
+	if (mtk_crtc->cmd_arm_fb) {
+		drm_framebuffer_put(mtk_crtc->cmd_arm_fb);
+		mtk_crtc->cmd_arm_fb = NULL;
+	}
 
 	mtk_crtc->enabled = false;
 }
