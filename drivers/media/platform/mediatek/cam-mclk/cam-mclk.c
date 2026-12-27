@@ -216,9 +216,9 @@ static void x676b_cam_mclk_extra(struct x676b_cam_mclk *priv)
 		clk = of_clk_get_from_provider(&spec);
 		if (IS_ERR(clk))
 			continue;
-		if (clk_prepare_enable(clk))
-			continue;
-		clk_set_parent(clk, priv->mclk_freq);
+		if (!clk_prepare_enable(clk))
+			clk_set_parent(clk, priv->mclk_freq);
+		clk_put(clk);
 	}
 
 	/*
@@ -233,18 +233,23 @@ static void x676b_cam_mclk_extra(struct x676b_cam_mclk *priv)
 		clk_prepare_enable(clk);
 		clk_set_rate(clk, 208000000);
 		dev_info(priv->dev, "camtm_sel = %lu Hz\n", clk_get_rate(clk));
+		clk_put(clk);
 	}
 
 	spec.args[0] = 88;	/* CLK_TOP_CAMTM */
 	clk = of_clk_get_from_provider(&spec);
-	if (!IS_ERR(clk))
+	if (!IS_ERR(clk)) {
 		clk_prepare_enable(clk);
+		clk_put(clk);
+	}
 
 	for (i = 126; i <= 129; i++) {	/* CLK_TOP_SENINF_SEL..SENINF3_SEL */
 		spec.args[0] = i;
 		clk = of_clk_get_from_provider(&spec);
-		if (!IS_ERR(clk))
+		if (!IS_ERR(clk)) {
 			clk_prepare_enable(clk);
+			clk_put(clk);
+		}
 	}
 	of_node_put(np);
 }
@@ -314,6 +319,7 @@ static int x676b_cam_mclk_probe(struct platform_device *pdev)
 	priv->v_cama1 = regulator_get(NULL, "VCAMA1");
 	priv->v_cama2 = regulator_get(NULL, "VCAMA2");
 
+	platform_set_drvdata(pdev, priv);
 	g_mclk = priv;
 	device_create_file(&pdev->dev, &dev_attr_mux);
 	dev_info(&pdev->dev, "camera MCLK %lu Hz, mux 0\n",
@@ -321,11 +327,32 @@ static int x676b_cam_mclk_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static void cam_reg_put(struct regulator *r)
+{
+	if (!IS_ERR_OR_NULL(r))
+		regulator_put(r);
+}
+
 static void x676b_cam_mclk_remove(struct platform_device *pdev)
 {
 	struct x676b_cam_mclk *priv = platform_get_drvdata(pdev);
 
 	device_remove_file(&pdev->dev, &dev_attr_mux);
+	if (!priv)
+		return;
+	if (priv->powered)
+		x676b_cam_power_off();
+	cam_reg_put(priv->v_cama2);
+	cam_reg_put(priv->v_cama1);
+	cam_reg_put(priv->v_camd);
+	cam_reg_put(priv->v_camio);
+	clk_disable_unprepare(priv->mclk_freq);
+	clk_disable_unprepare(priv->camtg2_sel);
+	clk_disable_unprepare(priv->camtg_sel);
+	clk_disable_unprepare(priv->camtg);
+	clk_disable_unprepare(priv->seninf);
+	pm_runtime_put_sync(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
 	if (g_mclk == priv)
 		g_mclk = NULL;
 }

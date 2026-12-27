@@ -459,7 +459,7 @@ static int x676b_sensor_s_stream(struct v4l2_subdev *sd, int enable)
 				x676b_i2c_read(s->client, &reg, 1, &val, 1);
 				dump[i + 1] = val;
 			}
-			dev_info(&s->client->dev,
+			dev_dbg(&s->client->dev,
 				 "stream_on rb: page=%#x id_hi=%#x shutter=%#x%02x 0x3e=%#x 0xf0=%#x\n",
 				 dump[0], dump[1], dump[2], dump[3], dump[4],
 				 dump[5]);
@@ -469,12 +469,12 @@ static int x676b_sensor_s_stream(struct v4l2_subdev *sd, int enable)
 				x676b_i2c_read(s->client, &reg, 1, &val, 1);
 				ev[i] = val;
 			}
-			dev_info(&s->client->dev,
+			dev_dbg(&s->client->dev,
 				 "gc02m1 regs: 01=%#x 0e=%#x 17=%#x 18=%#x 0f=%#x 12=%#x 24=%#x 25=%#x 26=%#x 30=%#x 31=%#x 32=%#x 33=%#x f7=%#x f8=%#x f9=%#x fa=%#x fc=%#x fd=%#x\n",
 				 ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6],
 				 ev[7], ev[8], ev[9], ev[10], ev[11], ev[12],
 				 ev[13], ev[14], ev[15], ev[16], ev[17], ev[18]);
-			dev_info(&s->client->dev, "vts: 41=%#x 42=%#x\n",
+			dev_dbg(&s->client->dev, "vts: 41=%#x 42=%#x\n",
 				 ev[19], ev[20]);
 			if (dump[4] != 0x90)
 				dev_warn(&s->client->dev,
@@ -516,7 +516,7 @@ static int x676b_sensor_s_stream(struct v4l2_subdev *sd, int enable)
 			u8 r16[2] = { 0x01, 0x00 }, v8 = 0;
 
 			ret = x676b_i2c_read(s->client, r16, 2, &v8, 1);
-			dev_info(&s->client->dev,
+			dev_dbg(&s->client->dev,
 				 "s5khm6sx 0x0100 readback=%#x (ret %d)\n",
 				 v8, ret);
 		}
@@ -536,7 +536,7 @@ static int x676b_sensor_s_stream(struct v4l2_subdev *sd, int enable)
 			u8 r16[2] = { 0x0b, 0x00 }, v16[2] = { 0, 0 };
 			int rret = x676b_i2c_read(s->client, r16, 2, v16, 2);
 
-			dev_info(&s->client->dev,
+			dev_dbg(&s->client->dev,
 				 "hi1631q 0x0b00 readback=%#x%02x (ret %d)\n",
 				 v16[0], v16[1], rret);
 		}
@@ -555,7 +555,7 @@ static int x676b_sensor_s_stream(struct v4l2_subdev *sd, int enable)
 	}
 
 	s->streaming = true;
-	dev_info(&s->client->dev, "stream on (%ux%u, %u lane(s))\n",
+	dev_dbg(&s->client->dev, "stream on (%ux%u, %u lane(s))\n",
 		 s->width, s->height, s->lanes);
 	return 0;
 }
