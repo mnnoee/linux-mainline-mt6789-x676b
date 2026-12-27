@@ -104,11 +104,7 @@ struct mtk_crtc {
 	struct drm_framebuffer		*cmd_fb_retire[MTK_CMD_FB_RETIRE_MAX];
 	unsigned int			cmd_fb_retire_cnt;
 	spinlock_t			cmd_fb_lock;
-	struct gpio_desc		*te_gpio;
-	int				te_irq;
-	struct device			*te_dev;
 	bool				te_mode;
-	bool				te_irq_disabled;
 	u64				te_count;
 	u64				te_seen;
 	u64				work_count;
@@ -327,44 +323,10 @@ static void mtk_crtc_lat_record(struct mtk_crtc *mtk_crtc)
 		mtk_crtc->lat_max_us = us;
 }
 
-static struct mtk_crtc *mtk_dsi_te_crtc;
-static irqreturn_t mtk_crtc_te_isr(int irq, void *data);
-void mtk_crtc_notify_dsi_te(void);
-void mtk_crtc_notify_dsi_te(void)
-{
-	struct mtk_crtc *crtc = READ_ONCE(mtk_dsi_te_crtc);
-
-	if (crtc)
-		mtk_crtc_te_isr(0, crtc);
-}
-
-void mtk_crtc_set_te_gpio_irq(bool enable);
-void mtk_crtc_set_te_gpio_irq(bool enable)
-{
-	struct mtk_crtc *crtc = READ_ONCE(mtk_dsi_te_crtc);
-	unsigned long flags;
-
-	if (!crtc || crtc->te_irq <= 0)
-		return;
-
-	spin_lock_irqsave(&crtc->cmd_fb_lock, flags);
-	if (!enable && !crtc->te_irq_disabled) {
-		disable_irq_nosync(crtc->te_irq);
-		crtc->te_irq_disabled = true;
-	} else if (enable && crtc->te_irq_disabled) {
-		crtc->te_irq_disabled = false;
-		enable_irq(crtc->te_irq);
-	}
-	spin_unlock_irqrestore(&crtc->cmd_fb_lock, flags);
-}
-
 static u64 mtk_crtc_lat_avg(struct mtk_crtc *mtk_crtc)
 {
 	return mtk_crtc->lat_n ? mtk_crtc->lat_sum_us / mtk_crtc->lat_n : 0;
 }
-
-extern bool mtk_dsi_hw_te_active(void);
-extern bool mtk_dsi_is_cmd_mode(struct device *dev);
 
 static bool mtk_crtc_is_cmd_dsi(struct mtk_crtc *mtk_crtc)
 {
@@ -374,21 +336,15 @@ static bool mtk_crtc_is_cmd_dsi(struct mtk_crtc *mtk_crtc)
 		return false;
 
 	comp = mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1];
-	if (!comp->funcs || !comp->funcs->trigger)
-		return false;
-
-	return mtk_dsi_is_cmd_mode(comp->dev);
+	return mtk_ddp_comp_is_cmd_mode(comp);
 }
 
-static irqreturn_t mtk_crtc_te_isr(int irq, void *data)
+static void mtk_crtc_cmd_te_cb(void *data)
 {
 	struct mtk_crtc *mtk_crtc = data;
 
-	if (irq && mtk_dsi_hw_te_active())
-		return IRQ_HANDLED;
-
 	if (!mtk_crtc->te_mode || !mtk_crtc->enabled || !mtk_crtc->ddp_comp_nr)
-		return IRQ_HANDLED;
+		return;
 
 	mtk_crtc->te_ts = ktime_get();
 	mtk_crtc->te_count++;
@@ -412,7 +368,7 @@ static irqreturn_t mtk_crtc_te_isr(int irq, void *data)
 
 		if (mtk_ddp_comp_is_busy(dsi_comp)) {
 			mtk_crtc->w_busy++;
-			return IRQ_HANDLED;
+			return;
 		}
 
 		/* Previous frame finished scanning out; safe to release it. */
@@ -485,12 +441,10 @@ static irqreturn_t mtk_crtc_te_isr(int irq, void *data)
 		}
 
 		schedule_delayed_work(&mtk_crtc->cmd_mode_work, 0);
-		return IRQ_HANDLED;
+		return;
 	}
 
 	schedule_delayed_work(&mtk_crtc->cmd_mode_work, 0);
-
-	return IRQ_HANDLED;
 }
 
 static unsigned int mtk_crtc_cmd_period_ms(struct mtk_crtc *mtk_crtc)
@@ -805,24 +759,6 @@ static void mtk_crtc_destroy(struct drm_crtc *crtc)
 	int i;
 
 	cancel_delayed_work_sync(&mtk_crtc->cmd_mode_work);
-
-	/*
-	 * The panel keeps pulsing TE after the CRTC is torn down.  Release the
-	 * IRQ first: drm_crtc_cleanup() clears crtc->dev, and an interrupt
-	 * arriving in between would dereference it.
-	 */
-	if (mtk_crtc->te_irq > 0) {
-		mtk_crtc->te_mode = false;
-		WRITE_ONCE(mtk_dsi_te_crtc, NULL);
-		if (!mtk_crtc->te_irq_disabled)
-			disable_irq(mtk_crtc->te_irq);
-		devm_free_irq(mtk_crtc->te_dev, mtk_crtc->te_irq, mtk_crtc);
-		mtk_crtc->te_irq = -1;
-	}
-	if (mtk_crtc->te_gpio) {
-		gpiod_put(mtk_crtc->te_gpio);
-		mtk_crtc->te_gpio = NULL;
-	}
 
 	mtk_crtc_cmd_drain_retire(mtk_crtc);
 	if (mtk_crtc->cmd_fb_scanout) {
@@ -1520,10 +1456,8 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 	drm_crtc_vblank_on(crtc);
 	mtk_crtc->enabled = true;
 	if (mtk_crtc_is_cmd_dsi(mtk_crtc)) {
-		if (te_pacing) {
+		if (te_pacing)
 			mtk_crtc->te_mode = true;
-			WRITE_ONCE(mtk_dsi_te_crtc, mtk_crtc);
-		}
 		if (cmd_tick)
 			/* Let the panel init and DPHY settle before the first
 			 * frame request, otherwise the DSI FSM wedges in BUSY.
@@ -1886,11 +1820,21 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 	 * the CRTC is still being constructed would otherwise dereference a
 	 * not-yet-initialised CRTC in mtk_crtc_ddp_irq().
 	 */
-	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
-		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+	mtk_crtc->te_mode = te_pacing && mtk_crtc_is_cmd_dsi(mtk_crtc);
+	if (mtk_crtc->te_mode) {
+		struct mtk_ddp_comp *dsi_comp =
+			mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1];
 
-		mtk_ddp_comp_register_vblank_cb(comp, mtk_crtc_ddp_irq,
-						&mtk_crtc->base);
+		mtk_ddp_comp_register_vblank_cb(dsi_comp, mtk_crtc_cmd_te_cb,
+						mtk_crtc);
+		dev_info(dev, "command mode frames paced by hardware DSI_TE\n");
+	} else {
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+			struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+			mtk_ddp_comp_register_vblank_cb(comp, mtk_crtc_ddp_irq,
+							&mtk_crtc->base);
+		}
 	}
 
 	if (gamma_lut_size)
@@ -1976,39 +1920,5 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 		mtk_crtc->ddp_comp_nr++;
 	}
 
-	/*
-	 * The "te-gpios" property lives on the mmsys node, but the GPIO and the
-	 * IRQ must be owned by this module: the mmsys device belongs to a
-	 * different driver, so devm resources attached to it would survive an
-	 * rmmod of mediatek_drm and leave a dangling interrupt handler behind.
-	 */
-	if (te_pacing && mtk_crtc_is_cmd_dsi(mtk_crtc)) {
-		mtk_crtc->te_mode = true;
-		WRITE_ONCE(mtk_dsi_te_crtc, mtk_crtc);
-
-		mtk_crtc->te_gpio = fwnode_gpiod_get_index(
-			of_fwnode_handle(mtk_crtc->mmsys_dev->of_node),
-			"te", 0, GPIOD_IN, dev_name(dev));
-		if (IS_ERR(mtk_crtc->te_gpio))
-			mtk_crtc->te_gpio = NULL;
-		if (mtk_crtc->te_gpio) {
-			mtk_crtc->te_dev = dev;
-			mtk_crtc->te_irq = gpiod_to_irq(mtk_crtc->te_gpio);
-			if (mtk_crtc->te_irq > 0) {
-				if (!devm_request_irq(dev, mtk_crtc->te_irq,
-						      mtk_crtc_te_isr,
-						      IRQF_TRIGGER_RISING,
-						      dev_name(dev), mtk_crtc)) {
-					dev_info(dev, "command mode fallback TE GPIO irq %d registered\n",
-						 mtk_crtc->te_irq);
-				} else {
-					mtk_crtc->te_irq = -1;
-				}
-			}
-		} else {
-			dev_info(dev, "command mode frames paced by hardware DSI_TE\n");
-		}
-	}
-	
 	return 0;
 }

@@ -61,6 +61,7 @@ struct mtk_ddp_comp_funcs {
 	void (*pre_trigger)(struct device *dev);
 	void (*trigger)(struct device *dev);
 	bool (*is_busy)(struct device *dev);
+	bool (*is_cmd_mode)(struct device *dev);
 	void (*mem_config)(struct device *dev, dma_addr_t addr,
 			   unsigned int pitch, unsigned int format);
 	void (*scanout_config)(struct device *dev, dma_addr_t addr,
@@ -187,6 +188,14 @@ static inline void mtk_ddp_comp_trigger(struct mtk_ddp_comp *comp)
 {
 	if (comp->funcs && comp->funcs->trigger)
 		comp->funcs->trigger(comp->dev);
+}
+
+static inline bool mtk_ddp_comp_is_cmd_mode(struct mtk_ddp_comp *comp)
+{
+	if (comp->funcs && comp->funcs->is_cmd_mode)
+		return comp->funcs->is_cmd_mode(comp->dev);
+
+	return false;
 }
 
 static inline void mtk_ddp_comp_register_vblank_cb(struct mtk_ddp_comp *comp,

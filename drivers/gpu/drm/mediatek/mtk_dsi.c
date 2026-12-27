@@ -48,18 +48,7 @@ MODULE_PARM_DESC(cmd_vendor_trigger_norst, "Vendor trigger sequence WITHOUT engi
 
 static bool hw_te_mode = true;
 module_param(hw_te_mode, bool, 0644);
-MODULE_PARM_DESC(hw_te_mode, "Use stock Android hardware DSI_TE (GPIO83 func1, CON_CTRL=0x09000000, DSI_FRAME_TRIG=0, DSI TE_RDY IRQ)");
-
-static bool hw_te_active;
-
-bool mtk_dsi_hw_te_active(void);
-bool mtk_dsi_hw_te_active(void)
-{
-	return READ_ONCE(hw_te_active);
-}
-
-extern void mtk_crtc_notify_dsi_te(void);
-extern void mtk_crtc_set_te_gpio_irq(bool enable);
+MODULE_PARM_DESC(hw_te_mode, "Use stock Android hardware DSI_TE (CON_CTRL=0x09000000, DSI_FRAME_TRIG=0, DSI TE_RDY IRQ)");
 
 static unsigned int dsi_data_rate_mbps;
 module_param(dsi_data_rate_mbps, uint, 0644);
@@ -281,6 +270,9 @@ struct mtk_dsi {
 	bool lanes_ready;
 	int irq;
 	struct mutex cmd_lock;
+	bool cmd_te_active;
+	void (*vblank_cb)(void *data);
+	void *vblank_cb_data;
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
 	const struct mtk_dsi_driver_data *driver_data;
@@ -767,16 +759,14 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
 	raw_st = readl(dsi->regs + DSI_INTSTA);
 	te_st = raw_st & (TE_RDY_INT_FLAG | EXT_TE_RDY_INT_FLAG);
 	if (dsi->driver_data->poll_cmd_done &&
-	    (hw_te_mode || READ_ONCE(hw_te_active)) && te_st) {
+	    READ_ONCE(dsi->cmd_te_active) && te_st) {
+		void (*vblank_cb)(void *data);
+
 		writel(~(te_st | (raw_st & CMD_DONE_INT_FLAG)),
 		       dsi->regs + DSI_INTSTA);
-		if (!hw_te_mode && READ_ONCE(hw_te_active)) {
-			WRITE_ONCE(hw_te_active, false);
-			mtk_crtc_set_te_gpio_irq(true);
-			dev_info(dsi->host.dev, "hw_te_mode OFF\n");
-			return IRQ_HANDLED;
-		}
-		mtk_crtc_notify_dsi_te();
+		vblank_cb = READ_ONCE(dsi->vblank_cb);
+		if (vblank_cb)
+			vblank_cb(dsi->vblank_cb_data);
 		return IRQ_HANDLED;
 	}
 
@@ -826,7 +816,7 @@ static void mtk_dsi_mt6789_sleepout(struct mtk_dsi *dsi)
 				 50, 20000);
 	if (ret)
 		dev_warn(dsi->host.dev, "sleepout timeout INTSTA=0x%08x\n", val);
-	writel(0x5004, dsi->regs + DSI_INTEN);
+	writel(0, dsi->regs + DSI_INTEN);
 	mtk_dsi_mask(dsi, DSI_INTSTA, BIT(6), 0);
 	writel(0, dsi->regs + DSI_PHY_LD0CON);
 	writel(0, dsi->regs + DSI_MODE_CTRL);
@@ -937,7 +927,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		       dsi->regs + DSI_SIZE_CON);
 		writel(CMDQ_SIZE_SEL, dsi->regs + DSI_CMDQ_SIZE);
 		writel(0, dsi->regs + DSI_INTSTA);
-		writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
+		writel(0, dsi->regs + DSI_INTEN);
 		writel(0x09000004, dsi->regs + DSI_CON_CTRL);
 		writel(0x09000000, dsi->regs + DSI_CON_CTRL);
 		dsi->lanes_ready = true;
@@ -1007,10 +997,7 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 		writel(0, dsi->regs + DSI_INTEN);
 		writel(0, dsi->regs + DSI_INTSTA);
 		writel(0, dsi->regs + dsi->driver_data->reg_cmdq_off);
-		if (READ_ONCE(hw_te_active)) {
-			WRITE_ONCE(hw_te_active, false);
-			mtk_crtc_set_te_gpio_irq(true);
-		}
+		WRITE_ONCE(dsi->cmd_te_active, false);
 		clk_disable_unprepare(dsi->engine_clk);
 		clk_disable_unprepare(dsi->digital_clk);
 		phy_power_off(dsi->phy);
@@ -1040,9 +1027,26 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 	if (dsi->enabled)
 		return;
 
-	mtk_dsi_set_mode(dsi);
-	if (dsi->driver_data->poll_cmd_done)
+	if (dsi->driver_data->poll_cmd_done &&
+	    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+		mtk_dsi_set_mode(dsi);
+		writel(0, dsi->regs + DSI_FRAME_TRIG);
+		writel(0x09000000, dsi->regs + DSI_CON_CTRL);
+		mtk_dsi_rxtx_control(dsi);
 		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, EXT_TE_EN);
+		if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
+			mtk_dsi_clk_hs_mode(dsi, 1);
+		writel(0, dsi->regs + DSI_INTSTA);
+		WRITE_ONCE(dsi->cmd_te_active, true);
+		dsi->enabled = true;
+		writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
+		dev_info(dsi->host.dev,
+			 "hw_te_mode ON: CON=0x09000000 TXRX=0x%x TRIG=0 INTEN=0x%lx\n",
+			 readl(dsi->regs + DSI_TXRX_CTRL), TE_RDY_INT_FLAG);
+		return;
+	}
+
+	mtk_dsi_set_mode(dsi);
 	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
 		mtk_dsi_clk_hs_mode(dsi, 1);
 	mtk_dsi_start(dsi);
@@ -1081,7 +1085,7 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, 0);
 		mtk_dsi_mask(dsi, DSI_CON_CTRL, CON_CTRL_TE_MODE, 0);
 		writel(0, dsi->regs + DSI_INTSTA);
-		WRITE_ONCE(hw_te_active, false);
+		WRITE_ONCE(dsi->cmd_te_active, false);
 		mtk_dsi_clk_hs_mode(dsi, 1);
 	}
 
@@ -1196,12 +1200,30 @@ void mtk_dsi_ddp_stop(struct device *dev)
 	mtk_dsi_poweroff(dsi);
 }
 
-bool mtk_dsi_is_cmd_mode(struct device *dev);
 bool mtk_dsi_is_cmd_mode(struct device *dev)
 {
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);
 
 	return !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO);
+}
+
+void mtk_dsi_register_vblank_cb(struct device *dev,
+				void (*vblank_cb)(void *),
+				void *vblank_cb_data)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+
+	WRITE_ONCE(dsi->vblank_cb_data, vblank_cb_data);
+	WRITE_ONCE(dsi->vblank_cb, vblank_cb);
+}
+
+void mtk_dsi_unregister_vblank_cb(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+
+	WRITE_ONCE(dsi->vblank_cb, NULL);
+	synchronize_irq(dsi->irq);
+	WRITE_ONCE(dsi->vblank_cb_data, NULL);
 }
 
 bool mtk_dsi_ddp_is_busy(struct device *dev)
@@ -1229,17 +1251,6 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 		return;
 
 	if (dsi->driver_data->poll_cmd_done && hw_te_mode) {
-		if (!READ_ONCE(hw_te_active)) {
-			writel(0, dsi->regs + DSI_FRAME_TRIG);
-			writel(0x09000000, dsi->regs + DSI_CON_CTRL);
-			mtk_dsi_rxtx_control(dsi);
-			mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, EXT_TE_EN);
-			writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
-			WRITE_ONCE(hw_te_active, true);
-			mtk_crtc_set_te_gpio_irq(false);
-			dev_info(dev, "hw_te_mode ON: CON=0x09000000 TXRX=0x%x TRIG=0 INTEN=0x%lx\n",
-				 readl(dsi->regs + DSI_TXRX_CTRL), TE_RDY_INT_FLAG);
-		}
 		if (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY)
 			return;
 		writel(DSI_CMDQ_MEM_START, dsi->regs + dsi->driver_data->reg_cmdq_off);
@@ -1248,9 +1259,8 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 		writel(0, dsi->regs + DSI_START);
 		writel(1, dsi->regs + DSI_START);
 		return;
-	} else if (READ_ONCE(hw_te_active)) {
-		WRITE_ONCE(hw_te_active, false);
-		mtk_crtc_set_te_gpio_irq(true);
+	} else if (READ_ONCE(dsi->cmd_te_active)) {
+		WRITE_ONCE(dsi->cmd_te_active, false);
 		dev_info(dev, "hw_te_mode OFF\n");
 	}
 
@@ -1564,7 +1574,7 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 
 	if (dsi->driver_data->poll_cmd_done &&
 	    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO) &&
-	    READ_ONCE(hw_te_active)) {
+	    READ_ONCE(dsi->cmd_te_active)) {
 		pause_hw_te = true;
 		writel(0, dsi->regs + DSI_INTEN);
 		synchronize_irq(dsi->irq);

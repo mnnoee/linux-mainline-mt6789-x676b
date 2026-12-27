@@ -321,6 +321,9 @@ static const struct mtk_ddp_comp_funcs ddp_dsi = {
 	.stop = mtk_dsi_ddp_stop,
 	.trigger = mtk_dsi_ddp_trigger,
 	.is_busy = mtk_dsi_ddp_is_busy,
+	.is_cmd_mode = mtk_dsi_is_cmd_mode,
+	.register_vblank_cb = mtk_dsi_register_vblank_cb,
+	.unregister_vblank_cb = mtk_dsi_unregister_vblank_cb,
 	.encoder_index = mtk_dsi_encoder_index,
 };
 
