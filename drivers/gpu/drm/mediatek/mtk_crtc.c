@@ -388,14 +388,30 @@ static void mtk_crtc_lat_record(struct mtk_crtc *mtk_crtc)
 		mtk_crtc->lat_max_us = us;
 }
 
+static struct mtk_crtc *mtk_dsi_te_crtc;
+static irqreturn_t mtk_crtc_te_isr(int irq, void *data);
+void mtk_crtc_notify_dsi_te(void);
+void mtk_crtc_notify_dsi_te(void)
+{
+	struct mtk_crtc *crtc = READ_ONCE(mtk_dsi_te_crtc);
+
+	if (crtc)
+		mtk_crtc_te_isr(0, crtc);
+}
+
 static u64 mtk_crtc_lat_avg(struct mtk_crtc *mtk_crtc)
 {
 	return mtk_crtc->lat_n ? mtk_crtc->lat_sum_us / mtk_crtc->lat_n : 0;
 }
 
+extern bool mtk_dsi_hw_te_active(void);
+
 static irqreturn_t mtk_crtc_te_isr(int irq, void *data)
 {
 	struct mtk_crtc *mtk_crtc = data;
+
+	if (irq && mtk_dsi_hw_te_active())
+		return IRQ_HANDLED;
 
 	if (!mtk_crtc->te_mode || !mtk_crtc->enabled || !mtk_crtc->ddp_comp_nr)
 		return IRQ_HANDLED;
@@ -408,6 +424,11 @@ static irqreturn_t mtk_crtc_te_isr(int irq, void *data)
 	 * (~20 us latency instead of 1-3 ms workqueue jitter) so the 15.1 ms
 	 * DSI transfer stays cleanly behind the panel's 16.67 ms refresh.
 	 */
+	if (cmd_fast_trigger && !cmd_memory_mode) {
+		drm_crtc_handle_vblank(&mtk_crtc->base);
+		mtk_crtc_complete_inflight_event(mtk_crtc);
+	}
+
 	if (cmd_fast_trigger && !cmd_memory_mode && mtk_crtc->cmd_armed &&
 	    !mtk_crtc->config_updating) {
 		int i;
@@ -439,6 +460,8 @@ static irqreturn_t mtk_crtc_te_isr(int irq, void *data)
 		mtk_mutex_enable(mtk_crtc->mutex);
 		mtk_crtc->trig_count++;
 		mtk_ddp_comp_trigger(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
+		if (mtk_crtc->event && !mtk_crtc->inflight_event)
+			mtk_crtc_capture_event(mtk_crtc);
 		mtk_crtc_lat_record(mtk_crtc);
 		mtk_crtc->cmd_last_te = mtk_crtc->te_count;
 		mtk_crtc->cmd_armed = false;
@@ -536,7 +559,7 @@ static void mtk_crtc_cmd_mode_work(struct work_struct *work)
 		busy = mtk_ddp_comp_is_busy(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
 
 		/* Complete the previous frame's flip before starting the next one. */
-		if (!busy && !cmd_isr_trigger)
+		if (!busy && !cmd_isr_trigger && cmd_memory_mode)
 			mtk_drm_finish_page_flip(mtk_crtc);
 
 		if (!busy && mtk_crtc->cmd_armed &&
@@ -2038,6 +2061,7 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 					      IRQF_TRIGGER_RISING,
 					      "x676b-te", mtk_crtc)) {
 				mtk_crtc->te_mode = true;
+				WRITE_ONCE(mtk_dsi_te_crtc, mtk_crtc);
 				dev_info(dev, "command mode frames paced by TE (irq %d)\n",
 					 mtk_crtc->te_irq);
 			} else {
