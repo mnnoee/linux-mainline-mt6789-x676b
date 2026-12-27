@@ -122,6 +122,9 @@ struct x676b_fc {
 	struct dentry *qc_dbg;
 
 	/* Cached last measurement. */
+	unsigned long last_update_jiffies;
+	unsigned long last_vbat_jiffies;
+	bool chg_disabled_by_ntc;
 	int ntc_sim_raw;
 	int batt_temp_c;
 	int dbg_raw, dbg_scale, dbg_scale2, dbg_v_mv, dbg_r_ohm;
@@ -353,13 +356,22 @@ static bool x676b_fc_fault(struct x676b_fc *fc)
 
 static void x676b_cc_hot_swap_reanchor(struct x676b_fc *fc);
 static void x676b_charge_policy_reset(struct x676b_fc *fc, const char *why);
+static int x676b_set_charger_prop(struct x676b_fc *fc,
+				  enum power_supply_property psp, int val);
 
 static void x676b_update(struct x676b_fc *fc)
 {
-	bool in_range, hot_swap, hot_remove, was_valid;
+	bool in_range, hot_swap, hot_remove, was_valid, need_enable = false;
 	int ret;
 
 	mutex_lock(&fc->lock);
+
+	if (fc->batt_state_init && READ_ONCE(fc->last_update_jiffies) &&
+	    time_before(jiffies, READ_ONCE(fc->last_update_jiffies) +
+				 msecs_to_jiffies(1500))) {
+		mutex_unlock(&fc->lock);
+		return;
+	}
 
 	was_valid = fc->batt_valid;
 	fc->batt_temp_c = 0;
@@ -399,6 +411,11 @@ static void x676b_update(struct x676b_fc *fc)
 	 * implemented yet. Unknown means "not allowed".
 	 */
 	fc->allow = allow_high_power && in_range;
+	WRITE_ONCE(fc->last_update_jiffies, jiffies ?: 1);
+	if (fc->batt_present && fc->batt_valid && fc->chg_disabled_by_ntc) {
+		fc->chg_disabled_by_ntc = false;
+		need_enable = true;
+	}
 
 	mutex_unlock(&fc->lock);
 
@@ -409,6 +426,8 @@ static void x676b_update(struct x676b_fc *fc)
 	 */
 	if (hot_remove)
 		x676b_charge_policy_reset(fc, "battery missing");
+	if (need_enable)
+		x676b_set_charger_prop(fc, POWER_SUPPLY_PROP_STATUS, 1);
 	if (hot_swap)
 		x676b_cc_hot_swap_reanchor(fc);
 }
@@ -451,6 +470,7 @@ static ssize_t x676b_batt_temp_sim_write(struct file *file,
 	    val > X676B_ADC_FULLSCALE - 1)
 		return -EINVAL;
 	WRITE_ONCE(fc->ntc_sim_raw, val);
+	WRITE_ONCE(fc->last_update_jiffies, 0);
 	return len;
 }
 
@@ -722,6 +742,14 @@ static int x676b_vbat_uv(struct x676b_fc *fc, int *uv)
 	bool nag_ok, hl_ok, force_hl;
 	int diff;
 
+	force_hl = READ_ONCE(fc->force_hl_vbat);
+	if (!force_hl && READ_ONCE(fc->last_vbat_jiffies) &&
+	    time_before(jiffies, READ_ONCE(fc->last_vbat_jiffies) +
+				 msecs_to_jiffies(1500))) {
+		*uv = READ_ONCE(fc->last_vbat_uv);
+		return 0;
+	}
+
 	/*
 	 * Primary source is the MT6358 PMIC NAG ADC.  Its latched sample can
 	 * stay frozen across a battery swap, so cross-check it with the
@@ -731,7 +759,6 @@ static int x676b_vbat_uv(struct x676b_fc *fc, int *uv)
 	 */
 	nag_ok = !x676b_read_nag_uv(&nag);
 	hl_ok = !x676b_read_hl_vbat_uv(fc, &hl);
-	force_hl = READ_ONCE(fc->force_hl_vbat);
 
 	if (nag_ok && hl_ok) {
 		diff = abs(nag - hl);
@@ -757,6 +784,7 @@ static int x676b_vbat_uv(struct x676b_fc *fc, int *uv)
 	}
 
 	WRITE_ONCE(fc->last_vbat_uv, *uv);
+	WRITE_ONCE(fc->last_vbat_jiffies, jiffies ?: 1);
 	return 0;
 }
 
@@ -914,7 +942,8 @@ static int x676b_cc_value(struct x676b_fc *fc, s64 *out)
 {
 	u32 design;
 	s64 now, v;
-	int cap, ret;
+	int cap = -EAGAIN, st, cur, ret;
+	bool need_init;
 
 	if (!fc->batt_info)
 		return -ENODEV;
@@ -924,29 +953,29 @@ static int x676b_cc_value(struct x676b_fc *fc, s64 *out)
 	ret = x676b_gauge_cc(fc, &now);
 	if (ret)
 		return ret;
+
+	/*
+	 * Sample OCV capacity before taking cc_lock: x676b_capacity_now()
+	 * calls x676b_update(), which may call x676b_cc_hot_swap_reanchor()
+	 * and take cc_lock on hot insertion.
+	 */
+	need_init = !READ_ONCE(fc->cc_init);
+	if (need_init) {
+		if (x676b_batt_status(fc, &st) ||
+		    x676b_gauge_current(fc, &cur))
+			return -EAGAIN;
+		if (abs(cur) > X676B_CC_REST_UA)
+			return -EAGAIN;
+		cap = x676b_capacity_now(fc);
+		if (cap < 0)
+			return cap;
+	}
+
 	mutex_lock(&fc->cc_lock);
 	if (!fc->cc_init) {
-		int st, cur;
-
-		/*
-		 * Anchor the absolute charge counter from OCV while the pack
-		 * is at rest.  This is allowed in Full/Charging/Discharging
-		 * so the first anchor can happen before the cable is cut;
-		 * under load or CV charging the VBAT is not an OCV sample.
-		 */
-		if (x676b_batt_status(fc, &st) ||
-		    x676b_gauge_current(fc, &cur)) {
-			mutex_unlock(&fc->cc_lock);
-			return -EAGAIN;
-		}
-		if (abs(cur) > X676B_CC_REST_UA) {
-			mutex_unlock(&fc->cc_lock);
-			return -EAGAIN;
-		}
-		cap = x676b_capacity_now(fc);
 		if (cap < 0) {
 			mutex_unlock(&fc->cc_lock);
-			return cap;
+			return -EAGAIN;
 		}
 		fc->cc_base = (s64)cap * design / 100;
 		fc->cc_ref = now;
@@ -964,13 +993,20 @@ static int x676b_cc_value(struct x676b_fc *fc, s64 *out)
 
 static int x676b_capacity_cc(struct x676b_fc *fc)
 {
+	struct x676b_battery_algo_info info;
+	u32 full_uah;
 	s64 cc;
 
 	if (fc->cc_stale)
 		return -EAGAIN;
 	if (x676b_cc_value(fc, &cc))
 		return -ENODEV;
-	return (int)(cc * 100 / x676b_design_uah(fc));
+	x676b_algo_read_info(x676b_design_uah(fc), &info);
+	full_uah = info.charge_full_uah ? info.charge_full_uah :
+					  x676b_design_uah(fc);
+	if (!full_uah)
+		return -ENODEV;
+	return clamp_t(int, (int)(cc * 100 / full_uah), 0, 100);
 }
 
 /*
@@ -1595,6 +1631,10 @@ static void x676b_charge_policy_reset(struct x676b_fc *fc, const char *why)
 	fc->policy_hv_reason = why;
 	x676b_policy_apply_limits(fc, X676B_SAFE_ICHG_UA,
 				  X676B_5V_AICR_UA, X676B_5V_MIVR_UV);
+	if (!fc->batt_present || !fc->batt_valid) {
+		x676b_set_charger_prop(fc, POWER_SUPPLY_PROP_STATUS, 0);
+		fc->chg_disabled_by_ntc = true;
+	}
 }
 
 static void x676b_charge_policy(struct x676b_fc *fc)
@@ -1607,6 +1647,10 @@ static void x676b_charge_policy(struct x676b_fc *fc)
 	if (!fc->batt_present || !fc->batt_valid) {
 		x676b_charge_policy_reset(fc, "battery missing");
 		return;
+	}
+	if (fc->chg_disabled_by_ntc) {
+		x676b_set_charger_prop(fc, POWER_SUPPLY_PROP_STATUS, 1);
+		fc->chg_disabled_by_ntc = false;
 	}
 	x676b_cc_resync(fc);
 
