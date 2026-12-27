@@ -8,6 +8,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -67,6 +68,7 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 {
 	struct musb *musb = glue->musb;
 	u8 devctl = readb(musb->mregs + MUSB_DEVCTL);
+	u8 power = musb_readb(musb->mregs, MUSB_POWER);
 	enum usb_role new_role;
 
 	if (role == glue->role)
@@ -80,6 +82,19 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		if (glue->role == USB_ROLE_NONE)
 			phy_power_on(glue->phy);
 
+		/*
+		 * Drop gadget D+ pull-up before acting as host and force
+		 * IDDIG low before asserting SESSION so MUSB starts as an
+		 * A-device instead of staying stuck in B-device mode.
+		 */
+		power &= ~MUSB_POWER_SOFTCONN;
+		musb_writeb(musb->mregs, MUSB_POWER, power);
+		phy_set_mode(glue->phy, glue->phy_mode);
+		if (devctl & MUSB_DEVCTL_SESSION) {
+			devctl &= ~MUSB_DEVCTL_SESSION;
+			musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+			udelay(100);
+		}
 		devctl |= MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
 		MUSB_HST_MODE(musb);
@@ -93,6 +108,11 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		if (glue->role == USB_ROLE_NONE)
 			phy_power_on(glue->phy);
 
+		phy_set_mode(glue->phy, glue->phy_mode);
+		if (musb->softconnect) {
+			power |= MUSB_POWER_SOFTCONN;
+			musb_writeb(musb->mregs, MUSB_POWER, power);
+		}
 		MUSB_DEV_MODE(musb);
 		break;
 	case USB_ROLE_NONE:
@@ -100,6 +120,9 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		new_role = USB_ROLE_NONE;
 		devctl &= ~MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+		power &= ~MUSB_POWER_SOFTCONN;
+		musb_writeb(musb->mregs, MUSB_POWER, power);
+		phy_set_mode(glue->phy, glue->phy_mode);
 		if (glue->role != USB_ROLE_NONE)
 			phy_power_off(glue->phy);
 
@@ -110,7 +133,6 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 	}
 
 	glue->role = new_role;
-	phy_set_mode(glue->phy, glue->phy_mode);
 
 	return 0;
 }
