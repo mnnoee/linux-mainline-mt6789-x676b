@@ -383,9 +383,8 @@ int mtk_memif_set_enable(struct mtk_base_afe *afe, int id)
 		return 0;
 	}
 
-	reg = memif->data->enable_reg;
-	if (afe->is_memif_bit_banding)
-		reg += 4;	/* AFE_AGENT_SET_OFFSET */
+	reg = memif->data->enable_set_reg > 0 ?
+	      memif->data->enable_set_reg : memif->data->enable_reg;
 
 	return mtk_regmap_update_bits(afe->regmap, reg,
 				      1, 1, memif->data->enable_shift);
@@ -403,11 +402,12 @@ int mtk_memif_set_disable(struct mtk_base_afe *afe, int id)
 		return 0;
 	}
 
-	reg = memif->data->enable_reg;
-	val = 0;
-	if (afe->is_memif_bit_banding) {
-		reg += 8;	/* AFE_AGENT_CLR_OFFSET */
+	if (memif->data->enable_clr_reg > 0) {
+		reg = memif->data->enable_clr_reg;
 		val = 1;	/* write 1 to clear */
+	} else {
+		reg = memif->data->enable_reg;
+		val = 0;
 	}
 
 	return mtk_regmap_update_bits(afe->regmap, reg,

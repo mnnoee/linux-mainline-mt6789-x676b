@@ -51,6 +51,8 @@ struct mtk_base_memif_data {
 	int int_odd_flag_reg;
 	int int_odd_flag_shift;
 	int enable_reg;
+	int enable_set_reg;
+	int enable_clr_reg;
 	int enable_shift;
 	int hd_reg;
 	int hd_shift;
@@ -114,7 +116,6 @@ struct mtk_base_afe {
 
 	struct mtk_base_afe_memif *memif;
 	int memif_size;
-	bool is_memif_bit_banding;
 	struct mtk_base_afe_irq *irqs;
 	int irqs_size;
 	int memif_32bit_supported;
