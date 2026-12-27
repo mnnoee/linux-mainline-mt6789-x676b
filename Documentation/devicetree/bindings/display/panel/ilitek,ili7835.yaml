@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/ilitek,ili7835.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Ilitek ILI7835 AMOLED MIPI-DSI panel
+
+maintainers:
+  - mnnoee <mnnoee@local>
+
+description: |
+  Ilitek ILI7835 1080x2400 60 Hz 4-lane MIPI-DSI command-mode AMOLED panel,
+  as used in the Infinix Note 12 Pro (X676B, MediaTek MT6789).
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    oneOf:
+      - const: ilitek,ili7835
+      - items:
+          - enum:
+              - infinix,x676b-ili7835
+          - const: ilitek,ili7835
+
+  reg:
+    maxItems: 1
+
+  reset-gpios: true
+  bias-gpios:
+    maxItems: 1
+    description: Optional power/bias enable GPIO used by boards without a fixed vci-supply regulator.
+
+  vci-supply:
+    description: Panel VCI power supply regulator.
+
+  port: true
+
+required:
+  - compatible
+  - reg
+  - reset-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    dsi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "infinix,x676b-ili7835", "ilitek,ili7835";
+            reg = <0>;
+            reset-gpios = <&pio 85 GPIO_ACTIVE_LOW>;
+            vci-supply = <&panel_vci>;
+
+            port {
+                panel_in: endpoint {
+                    remote-endpoint = <&dsi0_out>;
+                };
+            };
+        };
+    };
+
+...
