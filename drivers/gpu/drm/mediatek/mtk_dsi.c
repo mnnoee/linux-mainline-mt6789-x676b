@@ -51,21 +51,11 @@ module_param(hw_te_mode, bool, 0644);
 MODULE_PARM_DESC(hw_te_mode, "Use stock Android hardware DSI_TE (GPIO83 func1, CON_CTRL=0x09000000, DSI_FRAME_TRIG=0, DSI TE_RDY IRQ)");
 
 static bool hw_te_active;
-static void __iomem *gpio83_reg;
 
 bool mtk_dsi_hw_te_active(void);
 bool mtk_dsi_hw_te_active(void)
 {
 	return READ_ONCE(hw_te_active);
-}
-
-static void mtk_dsi_set_gpio83_mode(u32 mode)
-{
-	if (gpio83_reg) {
-		u32 v = readl(gpio83_reg);
-
-		writel((v & ~(0xfu << 12)) | ((mode & 0xfu) << 12), gpio83_reg);
-	}
 }
 
 extern void mtk_crtc_notify_dsi_te(void);
@@ -779,10 +769,9 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
 		writel(~(te_st | (raw_st & CMD_DONE_INT_FLAG)),
 		       dsi->regs + DSI_INTSTA);
 		if (!hw_te_mode && READ_ONCE(hw_te_active)) {
-			mtk_dsi_set_gpio83_mode(0);
 			WRITE_ONCE(hw_te_active, false);
 			mtk_crtc_set_te_gpio_irq(true);
-			dev_info(dsi->host.dev, "hw_te_mode OFF: GPIO83=func0\n");
+			dev_info(dsi->host.dev, "hw_te_mode OFF\n");
 			return IRQ_HANDLED;
 		}
 		mtk_crtc_notify_dsi_te();
@@ -1017,7 +1006,6 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 		writel(0, dsi->regs + DSI_INTSTA);
 		writel(0, dsi->regs + dsi->driver_data->reg_cmdq_off);
 		if (READ_ONCE(hw_te_active)) {
-			mtk_dsi_set_gpio83_mode(0);
 			WRITE_ONCE(hw_te_active, false);
 			mtk_crtc_set_te_gpio_irq(true);
 		}
@@ -1215,7 +1203,6 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 
 	if (dsi->driver_data->poll_cmd_done && hw_te_mode) {
 		if (!READ_ONCE(hw_te_active)) {
-			mtk_dsi_set_gpio83_mode(1); /* DSI_TE */
 			writel(0, dsi->regs + DSI_FRAME_TRIG);
 			writel(0x09000000, dsi->regs + DSI_CON_CTRL);
 			mtk_dsi_rxtx_control(dsi);
@@ -1223,7 +1210,7 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 			writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
 			WRITE_ONCE(hw_te_active, true);
 			mtk_crtc_set_te_gpio_irq(false);
-			dev_info(dev, "hw_te_mode ON: GPIO83=func1 CON=0x09000000 TXRX=0x%x TRIG=0 INTEN=0x%lx\n",
+			dev_info(dev, "hw_te_mode ON: CON=0x09000000 TXRX=0x%x TRIG=0 INTEN=0x%lx\n",
 				 readl(dsi->regs + DSI_TXRX_CTRL), TE_RDY_INT_FLAG);
 		}
 		if (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY)
@@ -1235,10 +1222,9 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 		writel(1, dsi->regs + DSI_START);
 		return;
 	} else if (READ_ONCE(hw_te_active)) {
-		mtk_dsi_set_gpio83_mode(0); /* GPIO for mt-eint 83 */
 		WRITE_ONCE(hw_te_active, false);
 		mtk_crtc_set_te_gpio_irq(true);
-		dev_info(dev, "hw_te_mode OFF: GPIO83=func0\n");
+		dev_info(dev, "hw_te_mode OFF\n");
 	}
 
 	if (!cmd_vendor_trigger && (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY))
@@ -1650,9 +1636,6 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	dsi->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dsi->regs))
 		return dev_err_probe(dev, PTR_ERR(dsi->regs), "Failed to ioremap memory\n");
-
-	if (dsi->driver_data->poll_cmd_done)
-		gpio83_reg = devm_ioremap(dev, 0x100053a0, 0x10);
 
 	dsi->phy = devm_phy_get(dev, "dphy");
 	if (IS_ERR(dsi->phy))

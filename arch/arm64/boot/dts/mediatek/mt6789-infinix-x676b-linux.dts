@@ -1564,7 +1564,6 @@
 			#clock-cells = <0x01>;
 			phandle = <0x40>;
 			mboxes = <0x200 0x00 0x07>, <0x200 0x01 0x07>, <0x200 0x02 0x07>;
-			te-gpios = <0x0d 0x53 0x00>;
 		};
 
 		display@14000000 {
@@ -1642,6 +1641,8 @@
 
 		dsi@14013000 {
 			compatible = "mediatek,mt6789-dsi";
+			pinctrl-names = "default";
+			pinctrl-0 = <0x300>;
 			mediatek,data-rate-mbps = <1120>;
 			reg = <0x14013000 0x1000>;
 			interrupts = <0x00 0x12d 0x04 0x00>;
@@ -1900,6 +1901,14 @@
 					pinmux = <0xb001>;
 					input-schmitt-enable;
 					bias-disable;
+				};
+			};
+
+			dsi_te_pins: dsi-te-pins {
+				phandle = <0x300>;
+
+				pins-te {
+					pinmux = <0x5301>; /* GPIO83 FUNC1: DSI_TE */
 				};
 			};
 
