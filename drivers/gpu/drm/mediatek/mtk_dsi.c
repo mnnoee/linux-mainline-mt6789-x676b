@@ -718,33 +718,6 @@ static s32 mtk_dsi_switch_to_cmd_mode(struct mtk_dsi *dsi, u8 irq_flag, u32 t)
 	}
 }
 
-static int dsi_dbg_seq;
-static int dsi_dbg_cmds;
-static bool dsi_dbg_trig;
-
-static void mtk_dsi_dbg_regs(struct mtk_dsi *dsi, const char *tag)
-{
-	dev_info(dsi->host.dev,
-		 "%s#%d: S=%x IEN=%x ISTA=%x CON=%x MODE=%x TXRX=%x PS=%x QSZ=%x TRIG=%x LCC=%x LD0=%x 14c=%x 160=%x 190=%x d00=%x d04=%x\n",
-		 tag, dsi_dbg_seq,
-		 readl(dsi->regs + DSI_START),
-		 readl(dsi->regs + DSI_INTEN),
-		 readl(dsi->regs + DSI_INTSTA),
-		 readl(dsi->regs + DSI_CON_CTRL),
-		 readl(dsi->regs + DSI_MODE_CTRL),
-		 readl(dsi->regs + DSI_TXRX_CTRL),
-		 readl(dsi->regs + DSI_PSCTRL),
-		 readl(dsi->regs + DSI_CMDQ_SIZE),
-		 readl(dsi->regs + DSI_FRAME_TRIG),
-		 readl(dsi->regs + DSI_PHY_LCCON),
-		 readl(dsi->regs + DSI_PHY_LD0CON),
-		 readl(dsi->regs + 0x14c),
-		 readl(dsi->regs + 0x160),
-		 readl(dsi->regs + 0x190),
-		 readl(dsi->regs + dsi->driver_data->reg_cmdq_off),
-		 readl(dsi->regs + dsi->driver_data->reg_cmdq_off + 4));
-}
-
 static void mtk_dsi_mt6789_sleepout(struct mtk_dsi *dsi)
 {
 	u32 val;
@@ -759,7 +732,8 @@ static void mtk_dsi_mt6789_sleepout(struct mtk_dsi *dsi)
 
 	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, val, val & BIT(6),
 				 50, 20000);
-	dev_info(dsi->host.dev, "sleepout ret=%d INTSTA=0x%08x\n", ret, val);
+	if (ret)
+		dev_warn(dsi->host.dev, "sleepout timeout INTSTA=0x%08x\n", val);
 	writel(0x5004, dsi->regs + DSI_INTEN);
 	mtk_dsi_mask(dsi, DSI_INTSTA, BIT(6), 0);
 	writel(0, dsi->regs + DSI_PHY_LD0CON);
@@ -813,7 +787,9 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	 * Allow the device tree to state the rate explicitly, otherwise derive
 	 * it from the mode as before.
 	 */
-	if (dsi->data_rate_mbps)
+	if (dsi_data_rate_mbps)
+		dsi->data_rate = dsi_data_rate_mbps * 1000000ULL;
+	else if (dsi->data_rate_mbps)
 		dsi->data_rate = dsi->data_rate_mbps * 1000000ULL;
 	else
 		dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
@@ -824,6 +800,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		dev_err(dev, "Failed to set data rate: %d\n", ret);
 		goto err_refcount;
 	}
+	dev_info(dev, "DSI link rate %llu Mbit/s\n", dsi->data_rate / 1000000ULL);
 
 	phy_power_on(dsi->phy);
 
@@ -869,12 +846,8 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		writel(0x09000004, dsi->regs + DSI_CON_CTRL);
 		writel(0x09000000, dsi->regs + DSI_CON_CTRL);
 		dsi->lanes_ready = true;
-		dsi_dbg_seq++;
-		dsi_dbg_cmds = 0;
-		dsi_dbg_trig = false;
 		mtk_dsi_mt6789_sleepout(dsi);
 		mtk_dsi_clk_hs_mode(dsi, 1);
-		mtk_dsi_dbg_regs(dsi, "pon");
 		return 0;
 	}
 
@@ -930,7 +903,6 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	mtk_dsi_stop(dsi);
 
 	if (dsi->driver_data->poll_cmd_done) {
-		mtk_dsi_dbg_regs(dsi, "poff_pre");
 		mtk_dsi_reset_engine(dsi);
 		mtk_dsi_clk_hs_mode(dsi, 0);
 		mtk_dsi_lane0_ulp_mode_enter(dsi);
@@ -970,6 +942,8 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 		return;
 
 	mtk_dsi_set_mode(dsi);
+	if (dsi->driver_data->poll_cmd_done)
+		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, EXT_TE_EN);
 	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
 		mtk_dsi_clk_hs_mode(dsi, 1);
 	mtk_dsi_start(dsi);
@@ -981,6 +955,11 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 {
 	if (!dsi->enabled)
 		return;
+
+	if (dsi->driver_data->poll_cmd_done) {
+		mtk_dsi_mask(dsi, DSI_FRAME_TRIG, FRAME_TRIG_EN, 0);
+		mtk_dsi_clk_hs_mode(dsi, 1);
+	}
 
 	dsi->enabled = false;
 }
@@ -1121,11 +1100,6 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 		u32 ctrl = readl(dsi->regs + DSI_CON_CTRL);
 		u32 trig = readl(dsi->regs + DSI_FRAME_TRIG);
 
-		if (!dsi_dbg_trig) {
-			dsi_dbg_trig = true;
-			mtk_dsi_dbg_regs(dsi, "trig");
-		}
-
 		writel(ctrl & ~CON_CTRL_TE_MODE, dsi->regs + DSI_CON_CTRL);
 		writel(trig | FRAME_TRIG_EN, dsi->regs + DSI_FRAME_TRIG);
 
@@ -1164,6 +1138,9 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 	writel(0x8001, dsi->regs + DSI_CMDQ_SIZE);
 
 	if (dsi->driver_data->ext_te) {
+		mtk_dsi_mask(dsi, DSI_FRAME_TRIG, FRAME_TRIG_EN, 0);
+		mtk_dsi_mask(dsi, DSI_CON_CTRL, CON_CTRL_TE_MODE,
+			     CON_CTRL_TE_MODE);
 		if (!(readl(dsi->regs + DSI_START) & BIT(0)))
 			writel(1, dsi->regs + DSI_START);
 		return;
@@ -1394,20 +1371,9 @@ static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 	 * only reliable completion signal is DSI_BUSY dropping in INTSTA.
 	 */
 	if (dsi->driver_data->poll_cmd_done) {
-		if (dsi_dbg_cmds == 0) {
-			dev_info(dsi->host.dev,
-				 "cmd0#%d: type=0x%x len=%zu flags=0x%x d00=%x d04=%x QSZ=%x\n",
-				 dsi_dbg_seq, msg->type, msg->tx_len, msg->flags,
-				 readl(dsi->regs + dsi->driver_data->reg_cmdq_off),
-				 readl(dsi->regs + dsi->driver_data->reg_cmdq_off + 4),
-				 readl(dsi->regs + DSI_CMDQ_SIZE));
-		}
-		dsi_dbg_cmds++;
 		if (readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
-				       !(val & DSI_BUSY), 10, 2000000)) {
-			mtk_dsi_dbg_regs(dsi, "cmd_to");
+				       !(val & DSI_BUSY), 10, 2000000))
 			return -ETIME;
-		}
 		return 0;
 	}
 
