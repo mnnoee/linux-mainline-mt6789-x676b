@@ -128,13 +128,9 @@ enum {
 	eint_inverter_state000,
 };
 
-extern int accdet_read_audio_res(unsigned int res_value);
-/* just be called by audio module for DC trim */
-extern void mt6358_accdet_late_init(unsigned long data);
-extern const struct file_operations *accdet_get_fops(void);
-extern void mt_accdet_remove(void);
-extern void mt_accdet_suspend(void);
-extern void mt_accdet_resume(void);
-extern void accdet_set_debounce(int state, unsigned int debounce);
-extern int mt6358_accdet_init(struct snd_soc_component *component, struct snd_soc_card *card);
+int mt6358_accdet_read_audio_res(unsigned int res_value);
+void mt6358_accdet_late_init(unsigned long data);
+void accdet_set_debounce(int state, unsigned int debounce);
+int mt6358_accdet_init(struct snd_soc_component *component,
+		       struct snd_soc_card *card);
 #endif
