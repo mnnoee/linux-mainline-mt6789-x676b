@@ -1050,15 +1050,33 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 
 static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 {
+	u32 val;
+
 	if (!dsi->enabled)
 		return;
 
-	if (dsi->driver_data->poll_cmd_done) {
+	dsi->enabled = false;
+
+	if (dsi->driver_data->poll_cmd_done &&
+	    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+		writel(0, dsi->regs + DSI_INTEN);
 		mtk_dsi_mask(dsi, DSI_FRAME_TRIG, FRAME_TRIG_EN, 0);
+
+		/* Let the in-flight frame finish while OVL/RDMA are still on */
+		if (readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+				       !(val & DSI_BUSY), 100, 30000)) {
+			mtk_dsi_stop(dsi);
+			mtk_dsi_reset_engine(dsi);
+		}
+
+		/* Disable HW TE gating so panel_unprepare() cmds pass after Sleep In */
+		mtk_dsi_stop(dsi);
+		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, 0);
+		mtk_dsi_mask(dsi, DSI_CON_CTRL, CON_CTRL_TE_MODE, 0);
+		writel(0, dsi->regs + DSI_INTSTA);
+		WRITE_ONCE(hw_te_active, false);
 		mtk_dsi_clk_hs_mode(dsi, 1);
 	}
-
-	dsi->enabled = false;
 }
 
 static int mtk_dsi_bridge_attach(struct drm_bridge *bridge,
