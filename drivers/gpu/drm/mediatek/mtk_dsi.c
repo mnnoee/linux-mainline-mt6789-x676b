@@ -718,16 +718,73 @@ static s32 mtk_dsi_switch_to_cmd_mode(struct mtk_dsi *dsi, u8 irq_flag, u32 t)
 	}
 }
 
+static int dsi_dbg_seq;
+static int dsi_dbg_cmds;
+static bool dsi_dbg_trig;
+
+static void mtk_dsi_dbg_regs(struct mtk_dsi *dsi, const char *tag)
+{
+	dev_info(dsi->host.dev,
+		 "%s#%d: S=%x IEN=%x ISTA=%x CON=%x MODE=%x TXRX=%x PS=%x QSZ=%x TRIG=%x LCC=%x LD0=%x 14c=%x 160=%x 190=%x d00=%x d04=%x\n",
+		 tag, dsi_dbg_seq,
+		 readl(dsi->regs + DSI_START),
+		 readl(dsi->regs + DSI_INTEN),
+		 readl(dsi->regs + DSI_INTSTA),
+		 readl(dsi->regs + DSI_CON_CTRL),
+		 readl(dsi->regs + DSI_MODE_CTRL),
+		 readl(dsi->regs + DSI_TXRX_CTRL),
+		 readl(dsi->regs + DSI_PSCTRL),
+		 readl(dsi->regs + DSI_CMDQ_SIZE),
+		 readl(dsi->regs + DSI_FRAME_TRIG),
+		 readl(dsi->regs + DSI_PHY_LCCON),
+		 readl(dsi->regs + DSI_PHY_LD0CON),
+		 readl(dsi->regs + 0x14c),
+		 readl(dsi->regs + 0x160),
+		 readl(dsi->regs + 0x190),
+		 readl(dsi->regs + dsi->driver_data->reg_cmdq_off),
+		 readl(dsi->regs + dsi->driver_data->reg_cmdq_off + 4));
+}
+
+static void mtk_dsi_mt6789_sleepout(struct mtk_dsi *dsi)
+{
+	u32 val;
+	int ret;
+
+	writel(0x5044, dsi->regs + DSI_INTEN);
+	writel(0x8, dsi->regs + DSI_PHY_LD0CON);
+	writel(0x100000, dsi->regs + DSI_MODE_CTRL);
+	writel(0x60089, dsi->regs + 0x0a0);
+	writel(0, dsi->regs + DSI_START);
+	writel(0x4, dsi->regs + DSI_START);
+
+	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, val, val & BIT(6),
+				 50, 20000);
+	dev_info(dsi->host.dev, "sleepout ret=%d INTSTA=0x%08x\n", ret, val);
+	writel(0x5004, dsi->regs + DSI_INTEN);
+	mtk_dsi_mask(dsi, DSI_INTSTA, BIT(6), 0);
+	writel(0, dsi->regs + DSI_PHY_LD0CON);
+	writel(0, dsi->regs + DSI_MODE_CTRL);
+	writel(0, dsi->regs + DSI_START);
+	writel(0x09000001, dsi->regs + DSI_CON_CTRL);
+	writel(0x09000000, dsi->regs + DSI_CON_CTRL);
+}
+
 static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
 {
 	if (!dsi->lanes_ready) {
 		dsi->lanes_ready = true;
 		mtk_dsi_rxtx_control(dsi);
+		if (dsi->driver_data->poll_cmd_done)
+			writel(0x3c, dsi->regs + 0x090);
 		usleep_range(30, 100);
 		mtk_dsi_reset_dphy(dsi);
-		mtk_dsi_clk_ulp_mode_leave(dsi);
-		mtk_dsi_lane0_ulp_mode_leave(dsi);
-		mtk_dsi_clk_hs_mode(dsi, 0);
+		if (dsi->driver_data->poll_cmd_done) {
+			mtk_dsi_mt6789_sleepout(dsi);
+		} else {
+			mtk_dsi_clk_ulp_mode_leave(dsi);
+			mtk_dsi_lane0_ulp_mode_leave(dsi);
+			mtk_dsi_clk_hs_mode(dsi, 0);
+		}
 		usleep_range(1000, 3000);
 		/* The reaction time after pulling up the mipi signal for dsi_rx */
 	}
@@ -782,11 +839,44 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		goto err_disable_engine_clk;
 	}
 
-	mtk_dsi_enable(dsi);
+	if (dsi->driver_data->poll_cmd_done) {
+		writel(0, dsi->regs + DSI_FRAME_TRIG);
+		writel(0, dsi->regs + 0x030);
+		mtk_dsi_mask(dsi, 0x190, BYPASS_SHADOW, BYPASS_SHADOW);
+		writel(0x01000002, dsi->regs + DSI_CON_CTRL);
+		writel(0x09000000, dsi->regs + DSI_CON_CTRL);
+	} else {
+		mtk_dsi_enable(dsi);
+	}
 
 	if (dsi->driver_data->has_shadow_ctl)
 		writel(FORCE_COMMIT | BYPASS_SHADOW,
 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
+
+	if (dsi->driver_data->poll_cmd_done) {
+		writel(0x0c140a0c, dsi->regs + DSI_PHY_TIMECON0);
+		writel(0x1337102c, dsi->regs + DSI_PHY_TIMECON1);
+		writel(0x0b290103, dsi->regs + DSI_PHY_TIMECON2);
+		writel(0x00121409, dsi->regs + DSI_PHY_TIMECON3);
+		writel(0x0001003c, dsi->regs + DSI_TXRX_CTRL);
+		writel(0x0000003c, dsi->regs + 0x090);
+		writel(0x00000960, dsi->regs + DSI_VACT_NL);
+		writel(0x2c030ca8, dsi->regs + DSI_PSCTRL);
+		writel(0x09600438, dsi->regs + DSI_SIZE_CON);
+		writel(0x00008000, dsi->regs + DSI_CMDQ_SIZE);
+		writel(0, dsi->regs + DSI_INTSTA);
+		writel(0x5004, dsi->regs + DSI_INTEN);
+		writel(0x09000004, dsi->regs + DSI_CON_CTRL);
+		writel(0x09000000, dsi->regs + DSI_CON_CTRL);
+		dsi->lanes_ready = true;
+		dsi_dbg_seq++;
+		dsi_dbg_cmds = 0;
+		dsi_dbg_trig = false;
+		mtk_dsi_mt6789_sleepout(dsi);
+		mtk_dsi_clk_hs_mode(dsi, 1);
+		mtk_dsi_dbg_regs(dsi, "pon");
+		return 0;
+	}
 
 	mtk_dsi_reset_engine(dsi);
 	mtk_dsi_phy_timconfig(dsi);
@@ -838,6 +928,24 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	 * after dsi is fully set.
 	 */
 	mtk_dsi_stop(dsi);
+
+	if (dsi->driver_data->poll_cmd_done) {
+		mtk_dsi_dbg_regs(dsi, "poff_pre");
+		mtk_dsi_reset_engine(dsi);
+		mtk_dsi_clk_hs_mode(dsi, 0);
+		mtk_dsi_lane0_ulp_mode_enter(dsi);
+		mtk_dsi_clk_ulp_mode_enter(dsi);
+		writel(0x00010200, dsi->regs + DSI_TXRX_CTRL);
+		writel(0, dsi->regs + DSI_START);
+		writel(0, dsi->regs + DSI_INTEN);
+		writel(0, dsi->regs + DSI_INTSTA);
+		writel(0, dsi->regs + dsi->driver_data->reg_cmdq_off);
+		clk_disable_unprepare(dsi->engine_clk);
+		clk_disable_unprepare(dsi->digital_clk);
+		phy_power_off(dsi->phy);
+		dsi->lanes_ready = false;
+		return;
+	}
 
 	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
 	mtk_dsi_reset_engine(dsi);
@@ -1003,12 +1111,20 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO)
 		return;
 
+	if (!dsi->enabled)
+		return;
+
 	if (!cmd_vendor_trigger && (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY))
 		return;
 
 	if (cmd_vendor_trigger) {
 		u32 ctrl = readl(dsi->regs + DSI_CON_CTRL);
 		u32 trig = readl(dsi->regs + DSI_FRAME_TRIG);
+
+		if (!dsi_dbg_trig) {
+			dsi_dbg_trig = true;
+			mtk_dsi_dbg_regs(dsi, "trig");
+		}
 
 		writel(ctrl & ~CON_CTRL_TE_MODE, dsi->regs + DSI_CON_CTRL);
 		writel(trig | FRAME_TRIG_EN, dsi->regs + DSI_FRAME_TRIG);
@@ -1278,9 +1394,20 @@ static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 	 * only reliable completion signal is DSI_BUSY dropping in INTSTA.
 	 */
 	if (dsi->driver_data->poll_cmd_done) {
+		if (dsi_dbg_cmds == 0) {
+			dev_info(dsi->host.dev,
+				 "cmd0#%d: type=0x%x len=%zu flags=0x%x d00=%x d04=%x QSZ=%x\n",
+				 dsi_dbg_seq, msg->type, msg->tx_len, msg->flags,
+				 readl(dsi->regs + dsi->driver_data->reg_cmdq_off),
+				 readl(dsi->regs + dsi->driver_data->reg_cmdq_off + 4),
+				 readl(dsi->regs + DSI_CMDQ_SIZE));
+		}
+		dsi_dbg_cmds++;
 		if (readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
-				       !(val & DSI_BUSY), 10, 2000000))
+				       !(val & DSI_BUSY), 10, 2000000)) {
+			mtk_dsi_dbg_regs(dsi, "cmd_to");
 			return -ETIME;
+		}
 		return 0;
 	}
 
@@ -1302,6 +1429,8 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	u32 dsi_mode;
 	int ret, i;
 
+	bool restore_hs = false;
+
 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
 	if (dsi_mode & MODE) {
 		mtk_dsi_stop(dsi);
@@ -1314,6 +1443,12 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 		irq_flag |= LPRX_RD_RDY_INT_FLAG;
 
 	mtk_dsi_lane_ready(dsi);
+
+	if (dsi->driver_data->poll_cmd_done && (msg->flags & MIPI_DSI_MSG_USE_LPM) &&
+	    mtk_dsi_clk_hs_state(dsi)) {
+		mtk_dsi_clk_hs_mode(dsi, 0);
+		restore_hs = dsi->enabled;
+	}
 
 	ret = mtk_dsi_host_send_cmd(dsi, msg, irq_flag);
 	if (ret)
@@ -1353,6 +1488,8 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 		 recv_cnt, *((u8 *)(msg->tx_buf)));
 
 restore_dsi_mode:
+	if (restore_hs)
+		mtk_dsi_clk_hs_mode(dsi, 1);
 	if (dsi_mode & MODE) {
 		mtk_dsi_set_mode(dsi);
 		mtk_dsi_start(dsi);
