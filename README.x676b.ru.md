@@ -26,7 +26,7 @@
 - **Фрагменты конфига для VoLTE IPsec:** `arch/arm64/configs/x676b_volte.config` (`=y`) и `x676b_volte_m.config` (`=m`)
 
 ## Что работает
-- **Платформа:** загрузка через U-Boot, 8 ГиБ RAM, UFS (`sda/sdb/sdc`), rootfs на UFS `linux` (`/dev/sdc65`, `tranfs` под recovery-linux), USB-гаджет (RNDIS + ACM), SSH, RTC, watchdog, ramoops/pstore, `cpufreq` (`performance`/`powersave`/`schedutil`, 2.0/2.2 ГГц), `cpuidle` (`WFI`, `cpuoff_l`, `clusteroff_l`) с `systimer@10017000` (`mtk-clkevt`), чистый ребут (~46–51 с до U-Boot)
+- **Платформа:** загрузка через U-Boot, 8 ГиБ RAM, UFS (`sda/sdb/sdc`), rootfs на UFS `linux` (`/dev/sdc65`) и microSD (`mmcblk0p1`; `tranfs` под recovery-linux), USB-гаджет (RNDIS + ACM), SSH, RTC, watchdog, ramoops/pstore, `cpufreq` (`performance`/`powersave`/`schedutil`, 2.0/2.2 ГГц), `cpuidle` (`WFI`, `cpuoff_l`, `clusteroff_l`) с `systimer@10017000` (`mtk-clkevt`), чистый ребут (~46–51 с до U-Boot)
 - **IOMMU:** `14016000.iommu` (`iommu_groups/0`: OVL, RDMA, VDEC `vcu-dma`, VENC, CAM)
 - **Дисплей и GPU:** ILI7835 1080×2400 @ 60 fps (direct-link `OVL0→RDMA0→DSI0`, TE-пейсинг), подсветка, Mali-G57 MC2 через Panfrost (`EGL 1.5`, `OpenGL 3.1`, `OpenGL ES 3.1` Mesa 26.3.3)
 - **Ввод и фидбек:** тач FT5452, кнопки PMIC/громкость/питание, вибромотор AW8622x (`vibrator`), **передняя** вспышка OCP81375 (`main:flash` / `LED1`)
@@ -54,6 +54,7 @@
 - **ISP / Camera HAL:** нет ISP, 3A и аппаратного JPEG-конвейера (только RAW)
 - **Mainline-драйверы беспроводной связи:** Wi-Fi, BT, FM и GNSS работают через внешние вендорские модули
 - **Восстановление / перезапуск модема:** нет EE-дампа и перезапуска MD1 из Linux
+- **Suspend-to-RAM (`s2idle` / `rtcwake -m mem`):** зависает при сне/пробуждении (не будится ни от RTC wakealarm, ни от кнопок, уходит в U-Boot)
 - **Видеокодеки:** нет AV1, WMV, RV30, RV40, HEIF; VP9 с `tile_cols_log2 > 1` возвращает `-EINVAL`
 
 ## Что не проверено на `7.4`
@@ -64,5 +65,4 @@
 - **Доработки VoLTE:** постоянный демон для входящих VoLTE-звонков (`re-REGISTER`), громкая связь с AEC
 - **Bluetooth / FM / GNSS:** живые тесты на `7.4`
 - **USB host / OTG:** внешняя периферия
-- **Suspend-to-RAM:** `rtcwake -m mem`
 - **SCP:** длительный стресс-тест стабильности

@@ -26,7 +26,7 @@ Mainline kernel port for the **Infinix Note 12 Pro (X676B)** based on upstream *
 - **VoLTE IPsec config fragments:** `arch/arm64/configs/x676b_volte.config` (`=y`) and `x676b_volte_m.config` (`=m`)
 
 ## Working
-- **Platform:** U-Boot boot, 8 GiB RAM, UFS (`sda/sdb/sdc`), rootfs on UFS `linux` (`/dev/sdc65`, `tranfs` reserved for recovery-linux), USB gadget (RNDIS + ACM), SSH, RTC, watchdog, ramoops/pstore, `cpufreq` (`performance`/`powersave`/`schedutil`, 2.0/2.2 GHz), `cpuidle` (`WFI`, `cpuoff_l`, `clusteroff_l`) with `systimer@10017000` (`mtk-clkevt`), clean reboot (~46–51 s to U-Boot)
+- **Platform:** U-Boot boot, 8 GiB RAM, UFS (`sda/sdb/sdc`), rootfs on UFS `linux` (`/dev/sdc65`) and microSD (`mmcblk0p1`; `tranfs` reserved for recovery-linux), USB gadget (RNDIS + ACM), SSH, RTC, watchdog, ramoops/pstore, `cpufreq` (`performance`/`powersave`/`schedutil`, 2.0/2.2 GHz), `cpuidle` (`WFI`, `cpuoff_l`, `clusteroff_l`) with `systimer@10017000` (`mtk-clkevt`), clean reboot (~46–51 s to U-Boot)
 - **IOMMU:** `14016000.iommu` (`iommu_groups/0`: OVL, RDMA, VDEC `vcu-dma`, VENC, CAM)
 - **Display & GPU:** ILI7835 1080×2400 @ 60 fps (`OVL0→RDMA0→DSI0` direct-link, TE pacing), backlight, Mali-G57 MC2 via Panfrost (`EGL 1.5`, `OpenGL 3.1`, `OpenGL ES 3.1` Mesa 26.3.3)
 - **Input & Feedback:** FT5452 touch, PMIC/volume/power keys, AW8622x haptic (`vibrator`), OCP81375 **front** flash (`main:flash` / `LED1`)
@@ -54,6 +54,7 @@ Mainline kernel port for the **Infinix Note 12 Pro (X676B)** based on upstream *
 - **ISP / Camera HAL:** no ISP, 3A, or hardware JPEG pipeline (RAW capture only)
 - **Mainline connectivity drivers:** Wi-Fi, BT, FM, and GNSS rely on out-of-tree vendor modules
 - **Modem recovery / runtime restart:** no EE dump or Linux-side MD1 restart
+- **Suspend-to-RAM (`s2idle` / `rtcwake -m mem`):** hangs on suspend/resume (does not wake from RTC wakealarm or buttons, resets to U-Boot)
 - **Video codecs:** no AV1, WMV, RV30, RV40, HEIF; VP9 with `tile_cols_log2 > 1` returns `-EINVAL`
 
 ## Not Tested on `7.4`
@@ -64,5 +65,4 @@ Mainline kernel port for the **Infinix Note 12 Pro (X676B)** based on upstream *
 - **VoLTE extras:** persistent daemon for incoming VoLTE calls (`re-REGISTER`), speakerphone AEC
 - **Bluetooth / FM / GNSS:** live runtime tests on `7.4`
 - **USB host / OTG:** external peripherals
-- **Suspend-to-RAM:** `rtcwake -m mem`
 - **SCP long-term stability:** stress test
