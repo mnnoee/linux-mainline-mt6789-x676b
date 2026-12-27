@@ -10,186 +10,25 @@
  */
 #include <linux/delay.h>
 #include <linux/io.h>
-#include <linux/io-pgtable.h>
 #include <linux/iommu.h>
 #include <linux/kernel.h>
 
 #include "x676b_cam.h"
 #include "x676b_cam_regs.h"
 
-/* ------------------------------------------------------------------------- */
-/* knobs for on-target experiments                                           */
-/* ------------------------------------------------------------------------- */
-static unsigned int phy_port_base;
-module_param(phy_port_base, uint, 0644);
-MODULE_PARM_DESC(phy_port_base, "MIPI RX PHY port 0 register offset");
-
-static unsigned int phy_port_stride = 0x4000;
-module_param(phy_port_stride, uint, 0644);
-MODULE_PARM_DESC(phy_port_stride, "MIPI RX PHY per-port register stride");
-
-static unsigned int ana_2000_ovr, ana_2004_ovr, ana_1000_ovr, ana_1004_ovr;
-module_param(ana_2000_ovr, uint, 0644);
-module_param(ana_2004_ovr, uint, 0644);
-module_param(ana_1000_ovr, uint, 0644);
-module_param(ana_1004_ovr, uint, 0644);
-MODULE_PARM_DESC(ana_2000_ovr, "override ANA+0x2000 (D-PHY lane control)");
-MODULE_PARM_DESC(ana_2004_ovr, "override ANA+0x2004 (D-PHY lane timing)");
-MODULE_PARM_DESC(ana_1000_ovr, "override ANA+0x1000 (D-PHY second sub-block)");
-MODULE_PARM_DESC(ana_1004_ovr, "override ANA+0x1004 (D-PHY second sub-block)");
-
-static unsigned int xcam_dphy_ports = 0x5;
-module_param(xcam_dphy_ports, uint, 0644);
-MODULE_PARM_DESC(xcam_dphy_ports,
-		 "bitmap of CSI ports that use D-PHY (default: ports 0 and 2)");
-
-static unsigned int camsv_id = 2;
-module_param(camsv_id, uint, 0644);
-MODULE_PARM_DESC(camsv_id, "CAMSV instance fed by cam_mux_out (0..3)");
-
-static unsigned int cam_mux_out = 5;
-module_param(cam_mux_out, uint, 0644);
-MODULE_PARM_DESC(cam_mux_out, "CAM_MUX output fed by the CSI port (0..15; 5 = CAMSV2)");
-
-static unsigned int cam_clk_hz;
-module_param(cam_clk_hz, uint, 0644);
-MODULE_PARM_DESC(cam_clk_hz, "set the CAM/CAMSV clock rate (vendor: 286 MHz; 0 = leave the boot default)");
-
-static unsigned int seninf_d00 = 1;
-module_param(seninf_d00, uint, 0644);
-MODULE_PARM_DESC(seninf_d00, "SENINF+0x0d00 value (1 = mux output gate on; vendor dump reads 0)");
-
-static unsigned int seninf_camsv_style;
-module_param(seninf_camsv_style, uint, 0644);
-MODULE_PARM_DESC(seninf_camsv_style,
-		 "use the vendor CAMSV-path SENINF mux config (2 FIFO entries, 0xad4=0xf0101) instead of the macro/ISP one");
-
-static unsigned int seninf_pass_dt;
-module_param(seninf_pass_dt, uint, 0644);
-MODULE_PARM_DESC(seninf_pass_dt,
-		 "leave SENINF CSI2 0xa20/0xa28 at zero (vendor macro/ISP path) instead of the 0x2b VC/DT table");
-
-static unsigned int cam_mux_chk = 1;
-module_param(cam_mux_chk, uint, 0644);
-MODULE_PARM_DESC(cam_mux_chk, "program the CAM_MUX output size checker (vendor top dump shows it disabled)");
-
-static unsigned int cam_mux_opt;
-module_param(cam_mux_opt, uint, 0644);
-MODULE_PARM_DESC(cam_mux_opt, "CAM_MUX VC/DT option value (0 = pass-through)");
-
-static unsigned int camsv_dma_cfg = 0x61000000;
-module_param(camsv_dma_cfg, uint, 0644);
-MODULE_PARM_DESC(camsv_dma_cfg, "CAMSV+0x418 value (vendor running: 0x61000000)");
-
-static unsigned int camsv_seq;
-module_param(camsv_seq, uint, 0644);
-MODULE_PARM_DESC(camsv_seq, "CAMSV frame sequence number written to 0x3c");
-
-static unsigned int camsv_rcnt_inc = 1;
-module_param(camsv_rcnt_inc, uint, 0644);
-MODULE_PARM_DESC(camsv_rcnt_inc, "value written to the FBC RCNT increment register (0 = skip)");
-
-static unsigned int tg_path_extra;
-module_param(tg_path_extra, uint, 0644);
-MODULE_PARM_DESC(tg_path_extra, "extra bits to OR into CAMSV 0x144 (TG path cfg)");
-
-static unsigned int imgo_workaround;
-module_param(imgo_workaround, uint, 0644);
-MODULE_PARM_DESC(imgo_workaround,
-		 "apply the vendor IMGO-error workaround: TG_FULL_SEL (0x144 bit15) and CMOS_RDY_SEL (0x130 bit14)");
-
-static unsigned int fh_on_sof;
-module_param(fh_on_sof, uint, 0644);
-MODULE_PARM_DESC(fh_on_sof, "rewrite the FH base/control on every SOF (per-frame CQ update)");
-
-static unsigned int db_on_sof;
-module_param(db_on_sof, uint, 0644);
-MODULE_PARM_DESC(db_on_sof, "toggle MODULE_EN.DB_EN on every SOF (per-frame double-buffer load)");
-
-static unsigned int rcnt_on_sof;
-module_param(rcnt_on_sof, uint, 0644);
-MODULE_PARM_DESC(rcnt_on_sof, "increment the FBC read counter (0x2c) on every SOF interrupt");
-
-static unsigned int camsv_grab_s;
-module_param(camsv_grab_s, uint, 0644);
-MODULE_PARM_DESC(camsv_grab_s, "TG_SEN_GRAB_LIN start line (skip leading dummy lines)");
-
-static int camsv_xsize_add = -1;
-module_param(camsv_xsize_add, int, 0644);
-MODULE_PARM_DESC(camsv_xsize_add, "0x430 = packed stride + this (default -1)");
-
-static int camsv_stride_add;
-module_param(camsv_stride_add, int, 0644);
-MODULE_PARM_DESC(camsv_stride_add, "0x438 low field = packed stride + this (default 0)");
-
-static unsigned int camsv_height;
-module_param(camsv_height, uint, 0644);
-MODULE_PARM_DESC(camsv_height, "override the CAMSV TG line count (0 = use the v4l2 height)");
-
-static unsigned int camsv_start_first = 1;
-module_param(camsv_start_first, uint, 0644);
-MODULE_PARM_DESC(camsv_start_first,
-		 "enable the CAMSV TG/DMA before starting the sensor, so the first frame is not entered mid-line");
-
-static unsigned int camsv_db_toggle = 1;
-module_param(camsv_db_toggle, uint, 0644);
-MODULE_PARM_DESC(camsv_db_toggle, "toggle DB_EN before enabling VF");
-
-static unsigned int test_buf_mb;
-module_param(test_buf_mb, uint, 0644);
-MODULE_PARM_DESC(test_buf_mb,
-		 "use a dma_alloc_coherent buffer of this many MiB for IMGO instead of the vb2 buffer");
-
-static unsigned int camsv_reg2d0 = 0x000e0010;
-module_param(camsv_reg2d0, uint, 0644);
-MODULE_PARM_DESC(camsv_reg2d0, "CAMSV+0x2d0 (vendor 2000-wide stream: 0xe0010, idle default: 0xc0010)");
-
-static unsigned int camsv_dma_special;
-module_param(camsv_dma_special, uint, 0644);
-MODULE_PARM_DESC(camsv_dma_special, "CAMSV+0x738 (DMA_SPECIAL_EN, FH_EN is bit4)");
-
-static unsigned int camsv_fh_en = 0x00000001;
-module_param(camsv_fh_en, uint, 0644);
-MODULE_PARM_DESC(camsv_fh_en, "CAMSV+0x800 (frame-header DMA control; vendor running value 1)");
-
-static unsigned int camsv_fh_sep;
-module_param(camsv_fh_sep, uint, 0644);
-MODULE_PARM_DESC(camsv_fh_sep, "give the frame-header DMA its own 4 KiB buffer (vendor does this)");
-
-static unsigned int camsv_fbc1 = 0x00008c00;
-module_param(camsv_fbc1, uint, 0644);
-MODULE_PARM_DESC(camsv_fbc1, "CAMSV+0xa00 (FBC_IMGO_CTL1; vendor running value 0x8c00)");
-
-static unsigned int larb13_bank = 2;
-module_param(larb13_bank, uint, 0644);
-MODULE_PARM_DESC(larb13_bank, "IOMMU bank selected for the CAMSV LARB13 ports (vendor: 2)");
-
-static unsigned int larb13_phys;
-module_param(larb13_phys, uint, 0644);
-MODULE_PARM_DESC(larb13_phys,
-		 "LARB13 NON_SEC_CON value for the CAMSV bank-2 ports when use_iommu=0");
-
-static unsigned int use_iommu;
-module_param(use_iommu, uint, 0644);
-MODULE_PARM_DESC(use_iommu, "route the CAMSV DMA through disp_iommu bank2 (identity mapping)");
-MODULE_PARM_DESC(cam_mux_out, "CAM_MUX output index feeding our CAMSV");
-
-/* Vendor CAMSV values, measured while 2000x1500 was being captured. */
-static unsigned int camsv_module_en = 0x40000015;
-module_param(camsv_module_en, uint, 0644);
-MODULE_PARM_DESC(camsv_module_en, "CAMSV MODULE_EN value");
-
-static unsigned int camsv_int_en = 0x00011871;
-module_param(camsv_int_en, uint, 0644);
-MODULE_PARM_DESC(camsv_int_en, "CAMSV INT_EN value");
-
-static unsigned int camsv_tg_sen_mode = 0x00012001;
-module_param(camsv_tg_sen_mode, uint, 0644);
-MODULE_PARM_DESC(camsv_tg_sen_mode, "CAMSV TG_SEN_MODE value");
-
-static unsigned int camsv_irq_en = 1;
-module_param(camsv_irq_en, uint, 0644);
-MODULE_PARM_DESC(camsv_irq_en, "enable CAMSV frame interrupts");
+/* Fixed MT6789 X676B hardware configuration defaults. */
+#define XCAM_PHY_PORT_STRIDE	0x4000
+#define XCAM_DPHY_PORTS		0x5	/* CSI0 and CSI2 use D-PHY */
+#define XCAM_CAM_MUX_OUT	5	/* CAMSV2 (LARB13 port 6) */
+#define XCAM_SENINF_D00		1
+#define XCAM_CAMSV_MODULE_EN	0x40000015
+#define XCAM_CAMSV_INT_EN	0x00011871
+#define XCAM_CAMSV_TG_SEN_MODE	0x00012001
+#define XCAM_CAMSV_REG2D0	0x000e0010
+#define XCAM_CAMSV_DMA_CFG	0x61000000
+#define XCAM_CAMSV_FH_EN	0x00000001
+#define XCAM_CAMSV_FBC1		0x00008c00
+#define XCAM_CAMSV_RCNT_INC	1
 
 static inline void xwr(void __iomem *base, u32 ofs, u32 val)
 {
@@ -231,8 +70,7 @@ static void xcam_field_wr(void __iomem *base, u32 ofs, u32 mask, u32 val)
 
 static void __iomem *xcam_ana(struct xcam_dev *cam, struct xcam_port *port)
 {
-	return cam->mipi_rx + phy_port_base +
-	       phy_port_stride * port->csi_port;
+	return cam->mipi_rx + XCAM_PHY_PORT_STRIDE * port->csi_port;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -248,25 +86,10 @@ int xcam_hw_power_on(struct xcam_dev *cam)
 
 	cam->use_dt_iommu = cam->has_dt_iommu &&
 		iommu_get_domain_for_dev(cam->dev) != NULL;
-	if (cam->has_dt_iommu && !cam->use_dt_iommu)
+	if (!cam->use_dt_iommu)
 		return dev_err_probe(cam->dev, -ENODEV,
 				     "iommus present but no IOMMU domain\n");
 
-	if (cam_clk_hz) {
-		unsigned int i;
-
-		for (i = 0; i < cam->num_clks; i++) {
-			struct clk *c = cam->clks[i].clk;
-
-			if (!c)
-				continue;
-			if (!strcmp(cam->clks[i].id, "cam") ||
-			    !strcmp(cam->clks[i].id, "camsv1") ||
-			    !strcmp(cam->clks[i].id, "camsv2") ||
-			    !strcmp(cam->clks[i].id, "camsv3"))
-				clk_set_rate(c, cam_clk_hz);
-		}
-	}
 	ret = clk_bulk_prepare_enable(cam->num_clks, cam->clks);
 	if (ret)
 		return ret;
@@ -276,24 +99,14 @@ int xcam_hw_power_on(struct xcam_dev *cam)
 	 * 14016000.iommu (region 0 / bank 0) and CAMSV2 is LARB13 port 6,
 	 * so its NON_SEC_CON must be 0x1 (F_MMU_EN, BANK_SEL=0).  All other
 	 * camera ports are unused by this capture path and are routed to
-	 * physical addressing (0).  Without DT iommus keep the legacy
-	 * manual/identity path (use_iommu / physical bypass).
+	 * physical addressing (0).
 	 */
 	if (cam->larb13) {
-		/*
-		 * The vendor programs larb13 ports 0,1,2,6,7,8 with
-		 * NON_SEC_CON = 0xaa01: MMU_EN plus BANK_SEL=2, while the
-		 * other camera ports use bank 0.
-		 */
-		static const u8 bank2[12] = { 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0 };
 		unsigned int i;
 
 		/*
-		 * OSTDL (outstanding-limit) per port and the QoS misc registers
-		 * are left at 0x3f3f by the bootloader for every port.  The
-		 * vendor running state uses much smaller per-port limits; port
-		 * 6 (CAMSV2) is 0x303 there.  Values below are the live vendor
-		 * dump (temp/camera/android/dumps/preview/larb13.txt).
+		 * OSTDL (outstanding-limit) per port from live vendor dump;
+		 * port 6 (CAMSV2) is 0x303.
 		 */
 		static const u16 larb13_ostdl[12] = {
 			0x0202, 0x0c0c, 0x0c0c, 0x0101, 0x0101, 0x0101,
@@ -301,35 +114,14 @@ int xcam_hw_power_on(struct xcam_dev *cam)
 		};
 
 		for (i = 0; i < 12; i++) {
-			u32 val;
-
 			xwr(cam->larb13, 0x200 + 4 * i, larb13_ostdl[i]);
-			if (cam->use_dt_iommu)
-				val = (i == 6) ? 0x1 : 0x0;
-			else
-				val = bank2[i] ? (use_iommu ?
-					(0x1 | (larb13_bank << 8) |
-					 (larb13_bank << 10) |
-					 (larb13_bank << 12) |
-					 (larb13_bank << 14)) :
-					larb13_phys) : 0;
-			xwr(cam->larb13, 0x380 + 4 * i, val);
+			xwr(cam->larb13, 0x380 + 4 * i, (i == 6) ? 0x1 : 0x0);
 		}
 		xwr(cam->larb13, 0x060, 0x00000fff);
 		xwr(cam->larb13, 0x024, 0x00370256);
 		xwr(cam->larb13, 0x040, 0x00000001);
-		/*
-		 * CAMSV2 is LARB13 port 6 (DT: iommus = <&iommu 0x201a6>).
-		 * Log the read-back so we can verify NON_SEC_CON is 0x1 when
-		 * the DT IOMMU domain is active.
-		 */
-		dev_info(cam->dev,
-			 "larb13 port6=%#x (want %#x) port0=%#x%s\n",
-			 xrd(cam->larb13, 0x398),
-			 cam->use_dt_iommu ? 0x1 :
-				(use_iommu ? (0x1 | (larb13_bank << 8)) : larb13_phys),
-			 xrd(cam->larb13, 0x380),
-			 cam->use_dt_iommu ? " (dt-iommu bank0)" : "");
+		dev_dbg(cam->dev, "larb13 port6=%#x (want 0x1) port0=%#x\n",
+			xrd(cam->larb13, 0x398), xrd(cam->larb13, 0x380));
 	}
 	if (cam->larb14) {
 		unsigned int i;
@@ -709,7 +501,7 @@ static void xcam_ana_apply(struct xcam_dev *cam, struct xcam_port *port)
 	void __iomem *g = xcam_ana(cam, port);
 	const u32 (*img)[2];
 	unsigned int n, i;
-	bool dphy = xcam_dphy_ports & BIT(port->csi_port);
+	bool dphy = XCAM_DPHY_PORTS & BIT(port->csi_port);
 
 	if (dphy) {
 		img = xcam_ana_image_dphy;
@@ -778,14 +570,6 @@ static void xcam_ana_apply(struct xcam_dev *cam, struct xcam_port *port)
 			xwr(g, 0x2030, 0x00000110);
 			xwr(g, 0x2034, 0x01010101);
 		}
-		if (ana_1000_ovr)
-			xwr(g, 0x1000, ana_1000_ovr);
-		if (ana_1004_ovr)
-			xwr(g, 0x1004, ana_1004_ovr);
-		if (ana_2000_ovr)
-			xwr(g, 0x2000, ana_2000_ovr);
-		if (ana_2004_ovr)
-			xwr(g, 0x2004, ana_2004_ovr);
 	}
 	/* D-PHY: 0x2000/0x2004 already came from the captured image. */
 	udelay(10);
@@ -861,7 +645,7 @@ int xcam_hw_port_config(struct xcam_dev *cam, struct xcam_port *port)
 	 * get 0x1 or its lanes are never decoded.
 	 */
 	xwr(cam->seninf_top, 0x0060 + 4 * port->csi_port,
-	    (xcam_dphy_ports & BIT(port->csi_port)) ? 0x1 : 0x2);
+	    (XCAM_DPHY_PORTS & BIT(port->csi_port)) ? 0x1 : 0x2);
 
 	/* SENINF instance. */
 	xwr(cam->seninf[inst], SENINF_CTRL, SENINF_CTRL_EN);
@@ -871,25 +655,19 @@ int xcam_hw_port_config(struct xcam_dev *cam, struct xcam_port *port)
 	 * D-PHY (port 2) does not use LNRD_TIMING at all: the vendor leaves
 	 * 0xa08 zero and the settle lives in the analog 0x2000 block.
 	 */
-	if (!(xcam_dphy_ports & BIT(port->csi_port)))
+	if (!(XCAM_DPHY_PORTS & BIT(port->csi_port)))
 		xwr(cam->seninf[inst], SENINF_CSI2_LNRD_TIMING,
 		    0x0002 | (settle << 8));
 
 	/* 0xa04 low byte: 0x36 for D-PHY (1/4 lanes), 0x37 for C-PHY (vendor). */
 	v = xrd(cam->seninf[inst], 0x0a04) & ~0xffu;
 	xwr(cam->seninf[inst], 0x0a04,
-	    v | ((xcam_dphy_ports & BIT(port->csi_port)) ? 0x36 : 0x37));
+	    v | ((XCAM_DPHY_PORTS & BIT(port->csi_port)) ? 0x36 : 0x37));
 	v = xrd(cam->seninf[inst], 0x0a10) & ~0xf00u;
 	xwr(cam->seninf[inst], 0x0a10, v | 0x100);
 
 	/* Per-lane timing; values measured from the vendor for 1, 3 and 4 lanes. */
-	if (seninf_camsv_style) {
-		xwr(cam->seninf[inst], 0x0a60, 0x100);
-		xwr(cam->seninf[inst], 0x0a64, 0x400);
-		xwr(cam->seninf[inst], 0x0a68, 0);
-		xwr(cam->seninf[inst], 0x0a6c, 0);
-		xwr(cam->seninf[inst], 0x0ad4, 0x000f0101);
-	} else if (port->lanes <= 1 || (xcam_dphy_ports & BIT(port->csi_port))) {
+	if (port->lanes <= 1 || (XCAM_DPHY_PORTS & BIT(port->csi_port))) {
 		xwr(cam->seninf[inst], 0x0a60, 0x100);
 		xwr(cam->seninf[inst], 0x0a64, 0x200);
 		xwr(cam->seninf[inst], 0x0a68, 0x400);
@@ -906,10 +684,6 @@ int xcam_hw_port_config(struct xcam_dev *cam, struct xcam_port *port)
 	for (v = 0; v < ARRAY_SIZE(xcam_seninf_csi2_table); v++)
 		xwr(cam->seninf[inst], xcam_seninf_csi2_table[v][0],
 		    xcam_seninf_csi2_table[v][1]);
-	if (seninf_pass_dt) {
-		xwr(cam->seninf[inst], 0x0a20, 0);
-		xwr(cam->seninf[inst], 0x0a28, 0);
-	}
 	/*
 	 * CSI-2 clock enable: 0xae0 = 0x20000 while the vendor streams
 	 * (0 when idle).  Without it the receiver never clocks, which is
@@ -922,7 +696,7 @@ int xcam_hw_port_config(struct xcam_dev *cam, struct xcam_port *port)
 	 * does not even see a VS, with it set the frame timing flows (the
 	 * vendor dump reads 0 only because it was taken after stop).
 	 */
-	xwr(cam->seninf[inst], 0x0d00, seninf_d00);
+	xwr(cam->seninf[inst], 0x0d00, XCAM_SENINF_D00);
 	xwr(cam->seninf[inst], 0x0d04,
 	    port->csi_port == 2 ? 0x001f0200 : 0x001f0208);
 
@@ -934,7 +708,7 @@ int xcam_hw_port_config(struct xcam_dev *cam, struct xcam_port *port)
 	/*
 	 * CAM_MUX block: start from the vendor's idle defaults so leftovers
 	 * from earlier experiments (every output pointing at one SENINF)
-	 * cannot confuse the routing, then route only cam_mux_out.
+	 * cannot confuse the routing, then route only XCAM_CAM_MUX_OUT.
 	 */
 	xwr(cam->seninf_top, 0x0400, 0x03020100);
 	xwr(cam->seninf_top, 0x0404, 0x07060504);
@@ -943,31 +717,25 @@ int xcam_hw_port_config(struct xcam_dev *cam, struct xcam_port *port)
 	for (v = 0; v < 16; v++)
 		xwr(cam->seninf_top, 0x0420 + 4 * v, 0);
 
-	xcam_field_wr(cam->seninf_top, SENINF_CAM_MUX_CTRL(cam_mux_out),
-		      xcam_nib_mask(cam_mux_out),
-		      xcam_nib_val(cam_mux_out, inst));
-	xwr(cam->seninf_top, 0x0420 + 4 * cam_mux_out, cam_mux_opt);
+	xcam_field_wr(cam->seninf_top, SENINF_CAM_MUX_CTRL(XCAM_CAM_MUX_OUT),
+		      xcam_nib_mask(XCAM_CAM_MUX_OUT),
+		      xcam_nib_val(XCAM_CAM_MUX_OUT, inst));
+	xwr(cam->seninf_top, 0x0420 + 4 * XCAM_CAM_MUX_OUT, 0);
 
 	/* Output checker: vendor mode 2 with the sensor geometry. */
-	if (cam_mux_chk) {
-		xwr(cam->seninf_top, SENINF_CAM_MUX_CHK_CTL0(cam_mux_out),
-		    0x00000002);
-		xwr(cam->seninf_top, SENINF_CAM_MUX_CHK_CTL1(cam_mux_out),
-		    (port->height << 16) | port->width);
-		xwr(cam->seninf_top, SENINF_CAM_MUX_CHK_RES(cam_mux_out),
-		    (port->height << 16) | port->width);
-	} else {
-		xwr(cam->seninf_top, SENINF_CAM_MUX_CHK_CTL0(cam_mux_out), 0);
-		xwr(cam->seninf_top, SENINF_CAM_MUX_CHK_CTL1(cam_mux_out), 0);
-		xwr(cam->seninf_top, SENINF_CAM_MUX_CHK_RES(cam_mux_out), 0);
-	}
-	xwr(cam->seninf_top, 0x0410, 0xe000 | BIT(cam_mux_out));
+	xwr(cam->seninf_top, SENINF_CAM_MUX_CHK_CTL0(XCAM_CAM_MUX_OUT),
+	    0x00000002);
+	xwr(cam->seninf_top, SENINF_CAM_MUX_CHK_CTL1(XCAM_CAM_MUX_OUT),
+	    (port->height << 16) | port->width);
+	xwr(cam->seninf_top, SENINF_CAM_MUX_CHK_RES(XCAM_CAM_MUX_OUT),
+	    (port->height << 16) | port->width);
+	xwr(cam->seninf_top, 0x0410, 0xe000 | BIT(XCAM_CAM_MUX_OUT));
 
-	dev_info(cam->dev,
-		 "csi%u: inst=%u lanes=%u ana0=%#x csi2=%#x topmux=%#x\\n",
-		 port->csi_port, inst, port->lanes, xrd(g, 0x00),
-		 xrd(cam->seninf[inst], SENINF_CSI2_CTL),
-		 xrd(cam->seninf_top, SENINF_TOP_MUX_CTRL0));
+	dev_dbg(cam->dev,
+		"csi%u: inst=%u lanes=%u ana0=%#x csi2=%#x topmux=%#x\n",
+		port->csi_port, inst, port->lanes, xrd(g, 0x00),
+		xrd(cam->seninf[inst], SENINF_CSI2_CTL),
+		xrd(cam->seninf_top, SENINF_TOP_MUX_CTRL0));
 	return 0;
 }
 
@@ -987,88 +755,6 @@ void xcam_hw_port_disable(struct xcam_dev *cam, struct xcam_port *port)
 /* CAMSV                                                                     */
 /* ------------------------------------------------------------------------- */
 
-/*
- * The vendor routes every camera CAMSV port through disp_iommu bank2
- * (LARB13 NON_SEC_CON = 0xaa01, bank select 2).  Mainline has no mt6789
- * IOMMU driver, so build the page table ourselves with the generic ARM
- * v7s allocator and program bank2's TTBR/control registers.  The buffer
- * is mapped identity so the DMA address stays the physical address.
- */
-static int xcam_iommu_map(struct xcam_dev *cam, dma_addr_t daddr, size_t size)
-{
-	size_t off;
-	int ret;
-
-	if (!cam->iop)
-		return -ENODEV;
-
-	/*
-	 * The disp_iommu block is clocked by the mmsys SMI_IOMMU gate
-	 * (CLK_MM_SMI_IOMMU, bit 20).  This whole path is only entered with
-	 * use_iommu=1, i.e. when the caller has decided that the DISP domain
-	 * is powered; touching mmsys with the display domain off hangs the
-	 * interconnect, so it must never happen unconditionally.
-	 */
-	if (cam->mmsys)
-		xwr(cam->mmsys, 0x008, BIT(20));
-	if (cam->iop_size) {
-		struct iommu_iotlb_gather gather = { };
-
-		for (off = 0; off < cam->iop_size; off += SZ_4K)
-			cam->iop->unmap_pages(cam->iop, cam->iop_daddr + off,
-					      SZ_4K, 1, &gather);
-		cam->iop_size = 0;
-	}
-	for (off = 0; off < size; off += SZ_4K) {
-		size_t mapped = 0;
-
-		ret = cam->iop->map_pages(cam->iop, daddr + off, daddr + off,
-					  SZ_4K, 1, IOMMU_READ | IOMMU_WRITE,
-					  GFP_KERNEL, &mapped);
-		if (ret || !mapped)
-			return ret ? ret : -EINVAL;
-	}
-	cam->iop_daddr = daddr;
-	cam->iop_size = size;
-
-	{
-		phys_addr_t pa = cam->iop->iova_to_phys(cam->iop, daddr);
-
-		dev_info(cam->dev,
-			 "iommu map: iova=%pad -> %pa (want %pa) ttbr=%#x\n",
-			 &daddr, &pa, &daddr,
-			 cam->iop_cfg.arm_v7s_cfg.ttbr);
-	}
-
-	/*
-	 * The translation table base and the global control/TLB registers
-	 * live in the main disp_iommu block (0x14016000); the "banks" only
-	 * hold per-bank fault status/interrupt state.  Mirror what the
-	 * vendor mtk_iommu driver does on attach: TTBR, ctrl, select both
-	 * banks for invalidation, then invalidate all.
-	 */
-	xwr(cam->iommu, 0x000, cam->iop_cfg.arm_v7s_cfg.ttbr & 0xffffff80);
-	xwr(cam->iommu, 0x110, 0x00001022);
-	xwr(cam->iommu, 0x02c, 0x00000003);	/* F_INVLD_EN0|1 */
-	wmb();
-	xwr(cam->iommu, 0x020, 0x00000002);	/* F_ALL_INVLD */
-	{
-		int i;
-
-		for (i = 0; i < 100; i++) {
-			if (xrd(cam->iommu, 0x12c))
-				break;
-			udelay(10);
-		}
-		xwr(cam->iommu, 0x12c, 0);
-	}
-	/* bank2 fault reporting (optional, helps diagnostics) */
-	xwr(cam->iommu2, 0x120, 0x00000063);
-	xwr(cam->iommu2, 0x124, 0x00001fbf);
-	udelay(20);
-	return 0;
-}
-
 #define CAMSV_IMGO_SIZE		0x1a8
 #define CAMSV_IMGO_DIM		0x1ac
 
@@ -1078,15 +764,10 @@ void xcam_hw_camsv_config(struct xcam_dev *cam, struct xcam_port *port,
 	void __iomem *sv = cam->camsv;
 	unsigned int i;
 
-	if (camsv_height)
-		height = camsv_height;
-
 	/*
 	 * Vendor ISP_Reset() for CAMSV: trigger the IMGO soft reset, wait
 	 * until the hardware reports it done (SW_CTL bits 0 and 1 set),
-	 * then pulse SW_RST and drop the trigger.  Without the wait the
-	 * IMGO stays in reset (DMA_SOF_RSTSTAT bit 0 = 1) and the TG never
-	 * leaves its idle state.
+	 * then pulse SW_RST and drop the trigger.
 	 */
 	xwr(sv, 0x0020, 0x00000000);
 	xwr(sv, 0x0020, 0x00000001);
@@ -1098,57 +779,20 @@ void xcam_hw_camsv_config(struct xcam_dev *cam, struct xcam_port *port,
 	xwr(sv, 0x0020, 0x00000004);
 	xwr(sv, 0x0a00, 0x00000100);	/* FBC_RESET pulse */
 	xwr(sv, 0x0020, 0x00000000);
-	dev_info(cam->dev, "camsv reset: sw_ctl=%#x rst=%#x\n",
-		 xrd(sv, 0x0020), xrd(sv, 0x0400));
+	dev_dbg(cam->dev, "camsv reset: sw_ctl=%#x rst=%#x\n",
+		xrd(sv, 0x0020), xrd(sv, 0x0400));
 
-	xwr(sv, CAMSV_MODULE_EN, camsv_module_en);
-	xwr(sv, CAMSV_INT_EN, camsv_irq_en ? camsv_int_en : 0);
+	xwr(sv, CAMSV_MODULE_EN, XCAM_CAMSV_MODULE_EN);
+	xwr(sv, CAMSV_INT_EN, XCAM_CAMSV_INT_EN);
 	xwr(sv, CAMSV_INT_STATUS, 0xffffffff);
 
-	xwr(sv, CAMSV_TG_SEN_MODE, camsv_tg_sen_mode);
-	if (tg_path_extra)
-		xset(sv, 0x0144, tg_path_extra);
-	if (imgo_workaround) {
-		xset(sv, 0x0144, BIT(15));	/* TG_FULL_SEL */
-		xset(sv, 0x0130, BIT(14));	/* CMOS_RDY_SEL */
-	}
+	xwr(sv, CAMSV_TG_SEN_MODE, XCAM_CAMSV_TG_SEN_MODE);
 	xwr(sv, CAMSV_TG_SEN_GRAB_PXL,
 	    FIELD_PREP(CAMSV_TG_SEN_GRAB_PXL_E, port->width));
 	xwr(sv, CAMSV_TG_SEN_GRAB_LIN,
-	    FIELD_PREP(CAMSV_TG_SEN_GRAB_LIN_S, camsv_grab_s) |
 	    FIELD_PREP(CAMSV_TG_SEN_GRAB_LIN_E, height));
 
-	if (use_iommu && !cam->use_dt_iommu) {
-		int mret = xcam_iommu_map(cam, daddr, PAGE_ALIGN(stride * height));
-
-		if (mret)
-			dev_warn(cam->dev, "iommu map failed: %d\n", mret);
-	}
-
-	if (test_buf_mb) {
-		if (!cam->test_cpu) {
-			cam->test_size = (size_t)test_buf_mb << 20;
-			cam->test_cpu = dma_alloc_coherent(cam->dev,
-							  cam->test_size,
-							  &cam->test_dma,
-							  GFP_KERNEL | GFP_DMA);
-			if (cam->test_cpu) {
-				memset(cam->test_cpu, 0, cam->test_size);
-				dev_info(cam->dev, "test buffer %zu MiB at %pad\n",
-					 cam->test_size, &cam->test_dma);
-			}
-			else
-				dev_warn(cam->dev, "test buffer alloc failed\n");
-		}
-		if (cam->test_cpu) {
-			daddr = cam->test_dma;
-			stride = 3200;
-			height = 1200;
-		}
-	}
-
-	if (cam->use_dt_iommu)
-		dev_info(cam->dev, "camsv: DT IOMMU iova=%pad\n", &daddr);
+	dev_dbg(cam->dev, "camsv: DT IOMMU iova=%pad\n", &daddr);
 	xwr(sv, CAMSV_IMGO_BASE_ADDR, (u32)daddr);
 	xwr(sv, CAMSV_IMGO_SIZE, stride * height);
 	xwr(sv, CAMSV_IMGO_DIM, (port->width << 16) | height);
@@ -1160,59 +804,30 @@ void xcam_hw_camsv_config(struct xcam_dev *cam, struct xcam_port *port,
 	 */
 	xwr(sv, 0x0014, 0x00000001);
 	xwr(sv, 0x0030, 0x00008005);
-	/*
-	 * 0x38/0x48 stay zero in the vendor's running state; writing them
-	 * has no effect and was a misreading of an idle dump.
-	 */
 	xwr(sv, 0x004c, 0x00000049);
 	xwr(sv, 0x0194, 0x00000019);
-	xwr(sv, 0x02d0, camsv_reg2d0);
-	xwr(sv, 0x0418, camsv_dma_cfg);
-	xwr(sv, 0x003c, camsv_seq);
-	/* The vendor running image has these cleared; the idle state does not. */
+	xwr(sv, 0x02d0, XCAM_CAMSV_REG2D0);
+	xwr(sv, 0x0418, XCAM_CAMSV_DMA_CFG);
+	xwr(sv, 0x003c, 0);
 	xwr(sv, 0x0058, 0);
 	xwr(sv, 0x005c, 0);
 	xwr(sv, 0x042c, 0x00800080);
-	/*
-	 * Packed RAW10 geometry: the DMA line size is the packed byte count
-	 * itself (stride = width*10/8 = 2000) minus one, the stride is the
-	 * packed byte count (16-byte multiple), and YSIZE is height-1.
-	 * The vendor's +3/+4 values belong to its unpacked/16-bit path.
-	 */
-	xwr(sv, 0x0430, stride + camsv_xsize_add);
+	xwr(sv, 0x0430, stride - 1);
 	xwr(sv, 0x0434, height - 1);
-	xwr(sv, 0x0438, 0x08070000 | (stride + camsv_stride_add));
+	xwr(sv, 0x0438, 0x08070000 | stride);
 	xwr(sv, 0x043c, 0x80000080);
 	xwr(sv, 0x0440, 0x00400030);
 	xwr(sv, 0x0444, 0x00200010);
-	/*
-	 * Frame-header (FH) DMA.  The vendor points it at a separate 4 KiB
-	 * buffer and enables it (0x800 = 1, 0x804 = that buffer), while the
-	 * earlier bring-up mirrored the IMGO base into 0x804.  Both modes
-	 * stay available for the experiment.
-	 */
-	if (camsv_fh_sep) {
-		if (!cam->fh_cpu) {
-			cam->fh_cpu = dma_alloc_coherent(cam->dev, PAGE_SIZE,
-							 &cam->fh_dma,
-							 GFP_KERNEL | GFP_DMA32);
-			if (!cam->fh_cpu)
-				dev_warn(cam->dev, "FH buffer alloc failed\n");
-			else
-				dev_info(cam->dev, "FH buffer %pad\n",
-					 &cam->fh_dma);
-		}
-	}
-	xwr(sv, 0x0738, camsv_dma_special);
-	xwr(sv, 0x0800, camsv_fh_en);
-	xwr(sv, 0x0804, cam->fh_cpu ? (u32)cam->fh_dma : (u32)daddr);
+	xwr(sv, 0x0738, 0);
+	xwr(sv, 0x0800, XCAM_CAMSV_FH_EN);
+	xwr(sv, 0x0804, (u32)daddr);
 
 	/* Frame buffer counter: enabled, the vendor keeps it at 0x8c00. */
-	xwr(sv, CAMSV_FBC_IMGO_CTL1, camsv_fbc1);
+	xwr(sv, CAMSV_FBC_IMGO_CTL1, XCAM_CAMSV_FBC1);
 	xwr(sv, CAMSV_FBC_IMGO_CTL2, 0x00010c0d);
 
-	dev_info(cam->dev, "camsv: base=%#x size=%u dim=%#x\\n", (u32)daddr,
-		 stride * height, (port->width << 16) | height);
+	dev_dbg(cam->dev, "camsv: base=%#x size=%u dim=%#x\n", (u32)daddr,
+		stride * height, (port->width << 16) | height);
 }
 
 void xcam_hw_camsv_set_addr(struct xcam_dev *cam, dma_addr_t daddr)
@@ -1225,96 +840,19 @@ void xcam_hw_camsv_fbc_reset(struct xcam_dev *cam)
 	/* Nothing to do: the counter runs freely on this configuration. */
 }
 
-void xcam_hw_kick(struct xcam_dev *cam)
-{
-	u32 v;
-
-	/* Re-arm the IMGO the same way the start path does. */
-	if (camsv_rcnt_inc)
-		xwr(cam->camsv, 0x002c, camsv_rcnt_inc);
-	v = xrd(cam->camsv, CAMSV_MODULE_EN);
-	xwr(cam->camsv, CAMSV_MODULE_EN, v & ~BIT(30));
-	xwr(cam->camsv, CAMSV_MODULE_EN, v | BIT(30));
-	dev_info(cam->dev, "kick: module=%#x fbc1=%#x fbc2=%#x\n",
-		 xrd(cam->camsv, CAMSV_MODULE_EN),
-		 xrd(cam->camsv, CAMSV_FBC_IMGO_CTL1),
-		 xrd(cam->camsv, CAMSV_FBC_IMGO_CTL2));
-}
-
-void xcam_hw_testbuf_stats(struct xcam_dev *cam)
-{
-	u32 *p = cam->test_cpu;
-	size_t pages, pg, last = 0;
-	int used = 0;
-
-	if (!p) {
-		dev_info(cam->dev, "no test buffer\n");
-		return;
-	}
-	pages = cam->test_size / 4096;
-	for (pg = 0; pg < pages; pg++)
-		if (p[pg * 1024]) {
-			used++;
-			last = pg;
-		}
-	dev_info(cam->dev,
-		 "testbuf: pages %d/%zu last=%zu off=%zu first=%08x fbc2=%#x\n",
-		 used, pages, last, last * 4096, p[0],
-		 xrd(cam->camsv, CAMSV_FBC_IMGO_CTL2));
-}
-
-void xcam_hw_rcnt_sof(struct xcam_dev *cam)
-{
-	u32 v;
-
-	if (rcnt_on_sof)
-		xwr(cam->camsv, 0x002c, rcnt_on_sof);
-	if (fh_on_sof && cam->fh_cpu) {
-		xwr(cam->camsv, 0x0804, (u32)cam->fh_dma);
-		xwr(cam->camsv, 0x0800, camsv_fh_en);
-	}
-	if (db_on_sof) {
-		v = xrd(cam->camsv, CAMSV_MODULE_EN);
-		xwr(cam->camsv, CAMSV_MODULE_EN, v & ~BIT(30));
-		xwr(cam->camsv, CAMSV_MODULE_EN, v | BIT(30));
-	}
-}
-
-bool xcam_hw_start_before_sensor(void)
-{
-	return !!camsv_start_first;
-}
-
 void xcam_hw_camsv_start(struct xcam_dev *cam)
 {
 	u32 v;
 
-	/*
-	 * The vendor HAL enqueues a buffer (IMG0 base + FBC read-count
-	 * increment) and then toggles DB_EN, which is what triggers the DB
-	 * load and lets the IMGO DMA leave its reset state.  Without the
-	 * RCNT increment the FBC has no buffer credit and the DMA never
-	 * writes; without the 0->1 transition of DB_EN the shadow registers
-	 * are never loaded (DMA_SOF_RSTSTAT bit 0 stays set).
-	 */
-	if (camsv_rcnt_inc)
-		xwr(cam->camsv, 0x002c, camsv_rcnt_inc);	/* FBC RCNT_INC */
-	if (camsv_db_toggle) {
-		v = xrd(cam->camsv, CAMSV_MODULE_EN);
-		xwr(cam->camsv, CAMSV_MODULE_EN, v & ~BIT(30));
-		xwr(cam->camsv, CAMSV_MODULE_EN, v | BIT(30));
-		/* Vendor top_enable also toggles TG DB_LOAD_DIS and FBC_DB_EN. */
-		v = xrd(cam->camsv, 0x0144);
-		xwr(cam->camsv, 0x0144, v | BIT(8));
-		xwr(cam->camsv, 0x0144, v & ~BIT(8));
-		/*
-		 * The vendor pulses FBC_DB_EN while DB_EN goes 0->1 and its
-		 * running state reads 0x8c00 (bit 9 clear).  Leaving bit 9
-		 * set made 0xa00 read 0x8e00, unlike the working dump.
-		 */
-		xwr(cam->camsv, CAMSV_FBC_IMGO_CTL1, camsv_fbc1 | BIT(9));
-		xwr(cam->camsv, CAMSV_FBC_IMGO_CTL1, camsv_fbc1);
-	}
+	xwr(cam->camsv, 0x002c, XCAM_CAMSV_RCNT_INC);	/* FBC RCNT_INC */
+	v = xrd(cam->camsv, CAMSV_MODULE_EN);
+	xwr(cam->camsv, CAMSV_MODULE_EN, v & ~BIT(30));
+	xwr(cam->camsv, CAMSV_MODULE_EN, v | BIT(30));
+	v = xrd(cam->camsv, 0x0144);
+	xwr(cam->camsv, 0x0144, v | BIT(8));
+	xwr(cam->camsv, 0x0144, v & ~BIT(8));
+	xwr(cam->camsv, CAMSV_FBC_IMGO_CTL1, XCAM_CAMSV_FBC1 | BIT(9));
+	xwr(cam->camsv, CAMSV_FBC_IMGO_CTL1, XCAM_CAMSV_FBC1);
 
 	xset(cam->camsv, CAMSV_TG_VF_CON, CAMSV_TG_VF_CON_VFDATA_EN);
 }
@@ -1357,46 +895,6 @@ void xcam_hw_dump_error(struct xcam_dev *cam)
 		xrd(sv, 0x02d0));
 	dev_err(cam->dev, "IMGO err ctx: fbc1=%#x fbc2=%#x\n",
 		xrd(sv, 0x0a00), xrd(sv, 0x0a04));
-	if (cam->fh_cpu) {
-		u32 *p = cam->fh_cpu;
-		int j, nz = 0;
-
-		for (j = 0; j < 1024; j++)
-			if (p[j])
-				nz++;
-		dev_err(cam->dev,
-			"FH buf %pad: nz=%d %08x %08x %08x %08x\n",
-			&cam->fh_dma, nz, p[0], p[1], p[2], p[3]);
-	}
-	if (cam->test_cpu) {
-		u32 *p = cam->test_cpu;
-		int j;
-
-		dev_err(cam->dev,
-			"test buf %pad: %08x %08x %08x %08x %08x %08x %08x %08x\n",
-			&cam->test_dma, p[0], p[1], p[2], p[3],
-			p[4], p[5], p[6], p[7]);
-		for (j = 0; j < 8; j++)
-			if (p[j])
-				break;
-		dev_err(cam->dev, "test buf %s\n",
-			j == 8 ? "still zero" : "HAS DATA");
-		{
-			size_t n = cam->test_size / 4;
-			size_t pages = cam->test_size / 4096, pg, last = 0;
-			int used = 0;
-
-			for (pg = 0; pg < pages; pg++) {
-				if (((u32 *)p)[pg * 1024]) {
-					used++;
-					last = pg;
-				}
-			}
-			dev_err(cam->dev,
-				"test buf pages %d/%zu last=%zu off=%zu first=%08x lastw=%08x\n",
-				used, pages, last, last * 4096, p[0], p[n - 1]);
-		}
-	}
 
 	for (i = 0; i < 16; i++)
 		v[i] = xrd(sv, 0x0410 + 4 * i);
@@ -1447,51 +945,42 @@ void xcam_hw_dump_error(struct xcam_dev *cam)
 			xrd(cam->larb13, 0x3a8), xrd(cam->larb13, 0x3ac),
 			xrd(cam->larb13, 0x008));
 
-	/* The fault registers are only readable with the IOMMU clock on. */
-	if (use_iommu && cam->iommu) {
-		dev_err(cam->dev,
-			"IOMMU: ttbr=%#x ctrl=%#x invld=%#x fst0=%#x fst1=%#x cpe=%#x int0=%#x int1=%#x\n",
-			xrd(cam->iommu, 0x000), xrd(cam->iommu, 0x110),
-			xrd(cam->iommu, 0x020), xrd(cam->iommu, 0x130),
-			xrd(cam->iommu, 0x134), xrd(cam->iommu, 0x12c),
-			xrd(cam->iommu, 0x120), xrd(cam->iommu, 0x124));
-	}
 }
 
 void xcam_dump_regs(struct xcam_dev *cam, const char *tag)
 {
 	unsigned int i;
 
-	dev_info(cam->dev, "--- %s: seninf top ---\\n", tag);
-	dev_info(cam->dev, " top_ctrl=%#x mux0=%#x mux1=%#x\\n",
-		 xrd(cam->seninf_top, SENINF_TOP_CTRL),
-		 xrd(cam->seninf_top, SENINF_TOP_MUX_CTRL0),
-		 xrd(cam->seninf_top, SENINF_TOP_MUX_CTRL1));
-	dev_info(cam->dev, " cam_mux=%#x %#x %#x\\n",
-		 xrd(cam->seninf_top, SENINF_CAM_MUX_CTRL(0)),
-		 xrd(cam->seninf_top, SENINF_CAM_MUX_CTRL(4)),
-		 xrd(cam->seninf_top, SENINF_CAM_MUX_CTRL(8)));
+	dev_dbg(cam->dev, "--- %s: seninf top ---\n", tag);
+	dev_dbg(cam->dev, " top_ctrl=%#x mux0=%#x mux1=%#x\n",
+		xrd(cam->seninf_top, SENINF_TOP_CTRL),
+		xrd(cam->seninf_top, SENINF_TOP_MUX_CTRL0),
+		xrd(cam->seninf_top, SENINF_TOP_MUX_CTRL1));
+	dev_dbg(cam->dev, " cam_mux=%#x %#x %#x\n",
+		xrd(cam->seninf_top, SENINF_CAM_MUX_CTRL(0)),
+		xrd(cam->seninf_top, SENINF_CAM_MUX_CTRL(4)),
+		xrd(cam->seninf_top, SENINF_CAM_MUX_CTRL(8)));
 
 	for (i = 0; i < XCAM_MAX_SENINF; i++) {
 		void __iomem *si = cam->seninf[i];
 
-		dev_info(cam->dev,
-			 " seninf%u ctrl=%#x csi2=%#x pkt=%#x irq=%#x mux=%#x\\n",
-			 i, xrd(si, SENINF_CTRL), xrd(si, SENINF_CSI2_CTL),
-			 xrd(si, 0x0adc), xrd(si, 0x0ac8),
-			 xrd(si, SENINF_MUX_CTRL));
+		dev_dbg(cam->dev,
+			" seninf%u ctrl=%#x csi2=%#x pkt=%#x irq=%#x mux=%#x\n",
+			i, xrd(si, SENINF_CTRL), xrd(si, SENINF_CSI2_CTL),
+			xrd(si, 0x0adc), xrd(si, 0x0ac8),
+			xrd(si, SENINF_MUX_CTRL));
 	}
 
-	dev_info(cam->dev, "--- %s: camsv ---\\n", tag);
-	dev_info(cam->dev, " module_en=%#x int_en=%#x int_st=%#x vf_con=%#x\\n",
-		 xrd(cam->camsv, CAMSV_MODULE_EN),
-		 xrd(cam->camsv, CAMSV_INT_EN),
-		 xrd(cam->camsv, CAMSV_INT_STATUS),
-		 xrd(cam->camsv, CAMSV_TG_VF_CON));
-	dev_info(cam->dev, " grab=%#x/%#x base=%#x size=%#x dim=%#x\\n",
-		 xrd(cam->camsv, CAMSV_TG_SEN_GRAB_PXL),
-		 xrd(cam->camsv, CAMSV_TG_SEN_GRAB_LIN),
-		 xrd(cam->camsv, CAMSV_IMGO_BASE_ADDR),
-		 xrd(cam->camsv, CAMSV_IMGO_SIZE),
-		 xrd(cam->camsv, CAMSV_IMGO_DIM));
+	dev_dbg(cam->dev, "--- %s: camsv ---\n", tag);
+	dev_dbg(cam->dev, " module_en=%#x int_en=%#x int_st=%#x vf_con=%#x\n",
+		xrd(cam->camsv, CAMSV_MODULE_EN),
+		xrd(cam->camsv, CAMSV_INT_EN),
+		xrd(cam->camsv, CAMSV_INT_STATUS),
+		xrd(cam->camsv, CAMSV_TG_VF_CON));
+	dev_dbg(cam->dev, " grab=%#x/%#x base=%#x size=%#x dim=%#x\n",
+		xrd(cam->camsv, CAMSV_TG_SEN_GRAB_PXL),
+		xrd(cam->camsv, CAMSV_TG_SEN_GRAB_LIN),
+		xrd(cam->camsv, CAMSV_IMGO_BASE_ADDR),
+		xrd(cam->camsv, CAMSV_IMGO_SIZE),
+		xrd(cam->camsv, CAMSV_IMGO_DIM));
 }

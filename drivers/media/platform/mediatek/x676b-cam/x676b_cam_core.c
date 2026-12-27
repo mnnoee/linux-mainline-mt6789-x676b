@@ -41,12 +41,7 @@
  */
 static const unsigned int xcam_pad_to_csi[XCAM_MAX_CSI_PORTS] = { 1, 0, 2 };
 
-static int force_csi_port = -1;
-module_param(force_csi_port, int, 0644);
-MODULE_PARM_DESC(force_csi_port, "force the CSI port of every pad (-1 = table)");
 #define XCAM_MAX_BUFFERS	8
-
-static struct xcam_dev *g_cam;
 
 struct xcam_async {
 	struct v4l2_async_connection asc;
@@ -170,17 +165,10 @@ static const struct v4l2_subdev_ops xcam_sd_ops = {
 	.pad = &xcam_pad_ops,
 };
 
-static unsigned int active_port = 0xffffffff;
-module_param(active_port, uint, 0644);
-MODULE_PARM_DESC(active_port, "force the active camera port (0..2)");
-
 static struct xcam_port *xcam_pick_port(struct xcam_dev *cam)
 {
 	unsigned int i;
 
-	if (active_port < XCAM_MAX_CSI_PORTS &&
-	    cam->ports[active_port].sensor)
-		return &cam->ports[active_port];
 	for (i = 0; i < XCAM_MAX_CSI_PORTS; i++) {
 		struct media_link *link;
 
@@ -332,8 +320,7 @@ static int xcam_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	xcam_dump_regs(cam, "before stream");
 
-	if (xcam_hw_start_before_sensor())
-		xcam_hw_camsv_start(cam);
+	xcam_hw_camsv_start(cam);
 
 	ret = v4l2_subdev_call(port->sensor, video, s_stream, 1);
 	if (ret) {
@@ -341,8 +328,6 @@ static int xcam_start_streaming(struct vb2_queue *q, unsigned int count)
 		goto err_port;
 	}
 
-	if (!xcam_hw_start_before_sensor())
-		xcam_hw_camsv_start(cam);
 	port->streaming = true;
 	return 0;
 
@@ -390,11 +375,6 @@ static void xcam_stop_streaming(struct vb2_queue *q)
 	INIT_LIST_HEAD(&cam->buf_queue);
 	spin_unlock_irqrestore(&cam->buf_lock, flags);
 }
-
-static unsigned int err_deliver;
-module_param(err_deliver, uint, 0644);
-MODULE_PARM_DESC(err_deliver,
-		 "diagnostic: deliver the buffer on the first IMGO_ERR (copies the test buffer if one is used)");
 
 static const struct vb2_ops xcam_vb2_ops = {
 	.queue_setup = xcam_queue_setup,
@@ -509,42 +489,13 @@ irqreturn_t xcam_irq(int irq, void *data)
 		if (done)
 			v = vb2_plane_vaddr(&done->vb2_buf, 0);
 		if (v)
-			dev_info(cam->dev,
-				 "buf after err: %08x %08x %08x %08x %08x %08x %08x %08x\n",
-				 ((u32 *)v)[0], ((u32 *)v)[1], ((u32 *)v)[2],
-				 ((u32 *)v)[3], ((u32 *)v)[4], ((u32 *)v)[5],
-				 ((u32 *)v)[6], ((u32 *)v)[7]);
+			dev_dbg(cam->dev,
+				"buf after err: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+				((u32 *)v)[0], ((u32 *)v)[1], ((u32 *)v)[2],
+				((u32 *)v)[3], ((u32 *)v)[4], ((u32 *)v)[5],
+				((u32 *)v)[6], ((u32 *)v)[7]);
 		xcam_hw_dump_error(cam);
-
-		if (err_deliver && done) {
-			/*
-			 * Diagnostic path: the DMA has written the frame (the
-			 * last lines are still in its pipeline), but the
-			 * hardware raises IMGO_ERR at the frame end instead of
-			 * PASS1_DONE.  Copy the test buffer (if any) into the
-			 * vb2 buffer and hand it to user space so the frame can
-			 * be inspected.
-			 */
-			if (v && cam->test_cpu) {
-				size_t n = vb2_plane_size(&done->vb2_buf, 0);
-
-				if (n > cam->test_size)
-					n = cam->test_size;
-				memcpy(v, cam->test_cpu, n);
-			}
-			done->vb2_buf.timestamp = ktime_get_ns();
-			done->sequence = cam->sequence++;
-			done->field = V4L2_FIELD_NONE;
-			cam->stats.frames++;
-			vb2_buffer_done(&done->vb2_buf, VB2_BUF_STATE_DONE);
-			cam->cur_buf = NULL;
-			/* Stop the error storm; the DMA is stalled anyway. */
-			writel(0, cam->camsv + CAMSV_INT_EN);
-		}
 	}
-
-	if (st & CAMSV_IRQ_SOF)
-		xcam_hw_rcnt_sof(cam);
 
 	if (st & CAMSV_IRQ_PASS1_DON) {
 		struct vb2_v4l2_buffer *done = cam->cur_buf;
@@ -767,8 +718,7 @@ static int xcam_parse_ports(struct xcam_dev *cam)
 	for (idx = 0; idx < XCAM_MAX_CSI_PORTS; idx++) {
 		struct xcam_port *port = &cam->ports[idx];
 
-		port->csi_port = force_csi_port >= 0 ? force_csi_port :
-						       xcam_pad_to_csi[idx];
+		port->csi_port = xcam_pad_to_csi[idx];
 		port->seninf_id = 2 * port->csi_port;	/* getCSIInfo: 2*port */
 		port->mux = 2 * port->csi_port;
 		port->cam_mux = 5;	/* CAMSV2 (LARB13 port 6, 14016000.iommu) */
@@ -903,219 +853,6 @@ static int xcam_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(xcam_status);
 
-/*
- * Register dump helper for bring-up: prints a hex dump of the MIPI RX ANA
- * block (0x11c80000..0x11c87fff) so the per-port layout can be identified
- * on real silicon.
- */
-static int xcam_ana_show(struct seq_file *s, void *unused)
-{
-	struct xcam_dev *cam = s->private;
-	unsigned int base;
-
-	xcam_hw_power_on(cam);
-	for (base = 0; base < 0x10000; base += 0x10) {
-		u32 v0 = readl(cam->mipi_rx + base);
-		u32 v1 = readl(cam->mipi_rx + base + 4);
-		u32 v2 = readl(cam->mipi_rx + base + 8);
-		u32 v3 = readl(cam->mipi_rx + base + 12);
-
-		if (!v0 && !v1 && !v2 && !v3)
-			continue;
-		seq_printf(s, "%04x: %08x %08x %08x %08x\n", base, v0, v1, v2,
-			   v3);
-	}
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(xcam_ana);
-
-/* Full unconditional dump of one port's MIPI RX sub-blocks. */
-static int xcam_dphy_show(struct seq_file *s, void *unused)
-{
-	struct xcam_dev *cam = s->private;
-	unsigned int sub, ofs;
-	unsigned int port = cam->active ? cam->active->csi_port : 2;
-
-	xcam_hw_power_on(cam);
-	for (sub = 0; sub < 0x4000; sub += 0x1000) {
-		for (ofs = 0; ofs < 0x300; ofs += 4)
-			seq_printf(s, "%04x=%08x\n", sub + ofs,
-				   readl(cam->mipi_rx + 0x4000 * port + sub +
-					 ofs));
-	}
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(xcam_dphy);
-
-/* Full SENINF dump (top page + 5 instances), non-zero registers only. */
-static int xcam_seninf_show(struct seq_file *s, void *unused)
-{
-	struct xcam_dev *cam = s->private;
-	unsigned int inst, ofs;
-
-	xcam_hw_power_on(cam);
-	for (inst = 0; inst < XCAM_MAX_SENINF; inst++) {
-		void __iomem *si = cam->seninf[inst];
-
-		for (ofs = 0; ofs < 0x2f0; ofs += 4) {
-			u32 v = readl(si + ofs);
-
-			if (v)
-				seq_printf(s, "seninf%u+%03x=%08x\n", inst,
-					   ofs, v);
-		}
-	}
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(xcam_seninf);
-
-/* Full CAMSV page dump, used to compare against the vendor streams. */
-static int xcam_camsvregs_show(struct seq_file *s, void *unused)
-{
-	struct xcam_dev *cam = s->private;
-	unsigned int ofs;
-
-	xcam_hw_power_on(cam);
-	for (ofs = 0; ofs < 0x1000; ofs += 4)
-		seq_printf(s, "%03x=%08x\n", ofs, readl(cam->camsv + ofs));
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(xcam_camsvregs);
-
-/* SENINF TOP page dump (0x000..0x5ff): mux selects and CAM_MUX state. */
-static int xcam_topregs_show(struct seq_file *s, void *unused)
-{
-	struct xcam_dev *cam = s->private;
-	unsigned int ofs;
-
-	xcam_hw_power_on(cam);
-	for (ofs = 0; ofs < 0x600; ofs += 4)
-		seq_printf(s, "%03x=%08x\n", ofs, readl(cam->seninf_top + ofs));
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(xcam_topregs);
-
-/*
- * Write-only poke helper:  echo "ana 0x8000 0xdeadbeef" > poke
- * Regions: ana, seninf (seninf<N>), camsv.
- */
-static ssize_t xcam_testdump_read(struct file *f, char __user *ubuf,
-				   size_t len, loff_t *ppos)
-{
-	struct xcam_dev *cam = f->private_data;	/* simple_open */
-
-	if (!cam->test_cpu)
-		return -ENODEV;
-	return simple_read_from_buffer(ubuf, len, ppos, cam->test_cpu,
-				       cam->test_size);
-}
-
-static const struct file_operations xcam_testdump_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = xcam_testdump_read,
-	.llseek = default_llseek,
-};
-
-static ssize_t xcam_kick_write(struct file *f, const char __user *ubuf,
-				size_t len, loff_t *ppos)
-{
-	struct xcam_dev *cam = f->private_data;	/* simple_open */
-	char buf[16];
-	unsigned int val;
-
-	if (len >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, len))
-		return -EFAULT;
-	buf[len] = 0;
-	if (sscanf(buf, "%x", &val) != 1)
-		return -EINVAL;
-	if (val & 1)
-		xcam_hw_kick(cam);
-	if (val & 2)
-		xcam_hw_testbuf_stats(cam);
-	return len;
-}
-
-static const struct file_operations xcam_kick_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = xcam_kick_write,
-	.llseek = noop_llseek,
-};
-
-static ssize_t xcam_poke_write(struct file *f, const char __user *ubuf,
-			       size_t len, loff_t *ppos)
-{
-	struct seq_file *sf = f->private_data;
-	struct xcam_dev *cam = sf->private;
-	char buf[64], region[16];
-	unsigned int off, val;
-	void __iomem *base = NULL;
-
-	if (len >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, len))
-		return -EFAULT;
-	buf[len] = 0;
-	if (sscanf(buf, "%15s %x %x", region, &off, &val) != 3)
-		return -EINVAL;
-	/* The registers are 32-bit; an unaligned access faults the CPU. */
-	if (off & 3)
-		return -EINVAL;
-
-	if (!strcmp(region, "ana"))
-		base = cam->mipi_rx;
-	else if (!strcmp(region, "camsv"))
-		base = cam->camsv;
-	else if (!strcmp(region, "larb0"))
-		base = cam->larb0;
-	else if (!strcmp(region, "larb13"))
-		base = cam->larb13;
-	else if (!strcmp(region, "larb14"))
-		base = cam->larb14;
-	else if (!strcmp(region, "camsys"))
-		base = cam->camsys;
-	else if (!strcmp(region, "smicam0"))
-		base = cam->smicam0;
-	else if (!strcmp(region, "smicam1"))
-		base = cam->smicam1;
-	else if (!strcmp(region, "smidisp"))
-		base = cam->smidisp;
-	else if (!strcmp(region, "iommu"))
-		base = cam->iommu;
-	else if (!strcmp(region, "mmsys"))
-		base = cam->mmsys;
-	else if (!strncmp(region, "seninf", 6))
-		base = cam->seninf[region[6] ? region[6] - '0' : 0];
-	if (!base)
-		return -EINVAL;
-
-	xcam_hw_power_on(cam);
-	if (val == 0xffffffff) {
-		dev_info(cam->dev, "poke %s+%03x = %#x\n",
-			 region, off, readl(base + off));
-		return len;
-	}
-	writel(val, base + off);
-	dev_info(cam->dev, "poke %s+%03x <= %#x (read back %#x)\n",
-		 region, off, val, readl(base + off));
-	return len;
-}
-
-static int xcam_poke_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, NULL, inode->i_private);
-}
-
-static const struct file_operations xcam_poke_fops = {
-	.owner = THIS_MODULE,
-	.open = xcam_poke_open,
-	.write = xcam_poke_write,
-	.llseek = noop_llseek,
-};
-
 /* ------------------------------------------------------------------------- */
 /* probe / remove                                                            */
 /* ------------------------------------------------------------------------- */
@@ -1154,10 +891,6 @@ static int xcam_clk_init(struct xcam_dev *cam)
 	return 0;
 }
 
-static unsigned int camsv_index = 0xffffffff;
-module_param(camsv_index, uint, 0644);
-MODULE_PARM_DESC(camsv_index, "override CAMSV instance 0..3 (default: from DT)");
-
 static int xcam_hw_map(struct xcam_dev *cam)
 {
 	struct platform_device *pdev = to_platform_device(cam->dev);
@@ -1180,59 +913,24 @@ static int xcam_hw_map(struct xcam_dev *cam)
 	if (IS_ERR(cam->mipi_rx))
 		return PTR_ERR(cam->mipi_rx);
 
-	if (camsv_index <= 7)
-		cam->camsv = devm_ioremap(&pdev->dev,
-					  0x1a090000 + camsv_index * 0x1000,
-					  0x1000);
-	else
-		cam->camsv = devm_platform_ioremap_resource_byname(pdev,
-								    "camsv");
+	cam->camsv = devm_platform_ioremap_resource_byname(pdev, "camsv");
 	if (IS_ERR(cam->camsv))
 		return PTR_ERR(cam->camsv);
 
-	cam->larb0 = devm_ioremap(cam->dev, 0x14003000, 0x1000);
 	cam->larb13 = devm_ioremap(cam->dev, 0x1a001000, 0x1000);
 	cam->larb14 = devm_ioremap(cam->dev, 0x1a002000, 0x1000);
 	cam->camsys = devm_ioremap(cam->dev, 0x1a000000, 0x1000);
 	cam->smicam0 = devm_ioremap(cam->dev, 0x1a00d000, 0x1000);
 	cam->smicam1 = devm_ioremap(cam->dev, 0x1a00c000, 0x1000);
 	cam->smidisp = devm_ioremap(cam->dev, 0x14002000, 0x1000);
-	cam->iommu = devm_ioremap(cam->dev, 0x14016000, 0x3000);
-	cam->iommu2 = devm_ioremap(cam->dev, 0x14018000, 0x1000);
-	cam->mmsys = devm_ioremap(cam->dev, 0x14000000, 0x1000);
-	if (!cam->larb0 || !cam->larb13 || !cam->larb14 || !cam->camsys ||
-	    !cam->smicam0 || !cam->smicam1 || !cam->smidisp || !cam->iommu ||
-	    !cam->iommu2 || !cam->mmsys)
+	if (!cam->larb13 || !cam->larb14 || !cam->camsys ||
+	    !cam->smicam0 || !cam->smicam1 || !cam->smidisp)
 		return -ENOMEM;
 
 	cam->has_dt_iommu = of_property_present(cam->dev->of_node, "iommus");
-	if (cam->has_dt_iommu) {
-		/*
-		 * Proper mtk_iommu/IOMMU path: the device is attached to
-		 * 14016000.iommu through the "iommus" property and VB2
-		 * buffers are mapped by the IOMMU DMA API.  Do not allocate
-		 * a private ARM v7s page table (it also clashes with the
-		 * mtk_iommu io-pgtable_armv7s_l2 slab cache).
-		 */
-		dev_info(cam->dev, "using DT IOMMU (iommus property)\n");
-	} else {
-		/*
-		 * Legacy fallback without DT IOMMU: minimal ARM v7s page table
-		 * for the manual identity mapping (use_iommu=1).
-		 */
-		cam->iop_cfg = (struct io_pgtable_cfg) {
-			.quirks = IO_PGTABLE_QUIRK_ARM_NS |
-				  IO_PGTABLE_QUIRK_NO_PERMS |
-				  IO_PGTABLE_QUIRK_ARM_MTK_EXT,
-			.pgsize_bitmap = SZ_4K | SZ_64K | SZ_1M | SZ_16M,
-			.ias = 34,
-			.oas = 32,
-			.iommu_dev = cam->dev,
-		};
-		cam->iop = alloc_io_pgtable_ops(ARM_V7S, &cam->iop_cfg, NULL);
-		if (!cam->iop)
-			dev_warn(cam->dev, "io-pgtable allocation failed\n");
-	}
+	if (!cam->has_dt_iommu)
+		return dev_err_probe(cam->dev, -ENODEV,
+				     "missing iommus property\n");
 
 	/*
 	 * SENINF instances live one 4 KiB page apart, starting at seninf_top.
@@ -1359,18 +1057,11 @@ static int xcam_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_nf_reg;
 
-	debugfs_create_file("status", 0444, NULL, cam, &xcam_status_fops);
-	debugfs_create_file("ana", 0444, NULL, cam, &xcam_ana_fops);
-	debugfs_create_file("seninf", 0444, NULL, cam, &xcam_seninf_fops);
-	debugfs_create_file("dphy", 0444, NULL, cam, &xcam_dphy_fops);
-	debugfs_create_file("camsvregs", 0444, NULL, cam, &xcam_camsvregs_fops);
-	debugfs_create_file("topregs", 0444, NULL, cam, &xcam_topregs_fops);
-	debugfs_create_file("poke", 0200, NULL, cam, &xcam_poke_fops);
-	debugfs_create_file("kick", 0200, NULL, cam, &xcam_kick_fops);
-	debugfs_create_file("testdump", 0400, NULL, cam, &xcam_testdump_fops);
+	cam->debugfs = debugfs_create_dir(XCAM_DRIVER_NAME, NULL);
+	debugfs_create_file("status", 0444, cam->debugfs, cam,
+			    &xcam_status_fops);
 
 	platform_set_drvdata(pdev, cam);
-	g_cam = cam;
 	dev_info(cam->dev, "MT6789 camera receiver registered as %s\n",
 		 video_device_node_name(vdev));
 	return 0;
@@ -1396,58 +1087,11 @@ err_media:
 static void xcam_remove(struct platform_device *pdev)
 {
 	struct xcam_dev *cam = platform_get_drvdata(pdev);
-	struct dentry *d;
 
-	if (cam->iop)
-		free_io_pgtable_ops(cam->iop);
 	pm_runtime_put_sync(cam->dev);
 	pm_runtime_disable(cam->dev);
 
-	d = debugfs_lookup("status", NULL);
-	if (d) {
-		debugfs_remove(d);
-		dput(d);
-	}
-	d = debugfs_lookup("ana", NULL);
-	if (d) {
-		debugfs_remove(d);
-		dput(d);
-	}
-	d = debugfs_lookup("dphy", NULL);
-	if (d) {
-		debugfs_remove(d);
-		dput(d);
-	}
-	d = debugfs_lookup("seninf", NULL);
-	if (d) {
-		debugfs_remove(d);
-		dput(d);
-	}
-	d = debugfs_lookup("poke", NULL);
-	if (d) {
-		debugfs_remove(d);
-		dput(d);
-	}
-	d = debugfs_lookup("kick", NULL);
-	if (d) {
-		debugfs_remove(d);
-		dput(d);
-	}
-	d = debugfs_lookup("testdump", NULL);
-	if (d) {
-		debugfs_remove(d);
-		dput(d);
-	}
-	d = debugfs_lookup("camsvregs", NULL);
-	if (d) {
-		debugfs_remove(d);
-		dput(d);
-	}
-	d = debugfs_lookup("topregs", NULL);
-	if (d) {
-		debugfs_remove(d);
-		dput(d);
-	}
+	debugfs_remove_recursive(cam->debugfs);
 
 	v4l2_async_nf_unregister(&cam->notifier);
 	v4l2_async_nf_cleanup(&cam->notifier);
@@ -1458,8 +1102,6 @@ static void xcam_remove(struct platform_device *pdev)
 	v4l2_device_unregister(&cam->v4l2_dev);
 	media_device_unregister(&cam->mdev);
 	media_device_cleanup(&cam->mdev);
-	if (g_cam == cam)
-		g_cam = NULL;
 }
 
 static const struct of_device_id xcam_of_match[] = {
