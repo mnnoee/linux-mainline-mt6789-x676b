@@ -625,9 +625,13 @@ static void mtk_drm_kms_deinit(struct drm_device *drm)
 
 DEFINE_DRM_GEM_FOPS(mtk_drm_fops);
 
+extern bool mtk_crtc_cmd_memory_mode(void);
+
 /*
- * MT6789: cacheable DMA GEM objects for fast CPU readback during
- * command-mode conversion.
+ * MT6789: cacheable DMA GEM objects are only needed for fast CPU readback
+ * in legacy cmd_memory_mode. Direct-link OVL0->RDMA0->DSI0 uses standard
+ * write-combined buffers so CPU software renderers (pixman/fbdev) stay
+ * coherent with non-coherent SMI/OVL scanout without per-frame dma_sync.
  */
 static struct drm_gem_object *
 mtk_drm_gem_create_object(struct drm_device *drm, size_t size)
@@ -638,7 +642,8 @@ mtk_drm_gem_create_object(struct drm_device *drm, size_t size)
 	if (!obj)
 		return ERR_PTR(-ENOMEM);
 
-	obj->map_noncoherent = true;
+	if (mtk_crtc_cmd_memory_mode())
+		obj->map_noncoherent = true;
 
 	return &obj->base;
 }

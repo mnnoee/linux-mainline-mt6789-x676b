@@ -39,6 +39,8 @@
 #include "mtk_drm_drv.h"
 #include "mtk_plane.h"
 
+#define MTK_CMD_FB_RETIRE_MAX		8
+
 /*
  * struct mtk_crtc - MediaTek specific crtc structure.
  * @base: crtc object.
@@ -104,11 +106,17 @@ struct mtk_crtc {
 	u64				cmd_last_te;
 	struct drm_framebuffer		*cmd_fb_cur;
 	dma_addr_t			cmd_fb_cur_addr;
+	unsigned int			cmd_fb_cur_pitch;
+	uint32_t			cmd_fb_cur_fmt;
+	struct drm_framebuffer		*cmd_fb_scanout;
+	struct drm_framebuffer		*cmd_fb_retire[MTK_CMD_FB_RETIRE_MAX];
+	unsigned int			cmd_fb_retire_cnt;
 	spinlock_t			cmd_fb_lock;
 	struct gpio_desc		*te_gpio;
 	int				te_irq;
 	struct device			*te_dev;
 	bool				te_mode;
+	bool				te_irq_disabled;
 	u64				te_count;
 	u64				te_seen;
 	u64				work_count;
@@ -189,6 +197,12 @@ static bool cmd_ddp_irq = false;
 static bool cmd_memory_mode;
 module_param(cmd_memory_mode, bool, 0644);
 MODULE_PARM_DESC(cmd_memory_mode, "Legacy RDMA memory mode (software RGB888 conversion); default is direct-link OVL0->RDMA0->DSI0");
+
+bool mtk_crtc_cmd_memory_mode(void);
+bool mtk_crtc_cmd_memory_mode(void)
+{
+	return cmd_memory_mode;
+}
 static bool te_pacing = true;
 module_param(te_pacing, bool, 0644);
 MODULE_PARM_DESC(te_pacing, "Pace command-mode frames with the panel TE pin instead of a timer");
@@ -220,15 +234,16 @@ MODULE_PARM_DESC(cmd_isr_trigger, "In RDMA memory mode, start the frame from the
  */
 static void mtk_crtc_complete_inflight_event(struct mtk_crtc *mtk_crtc)
 {
-	struct drm_pending_vblank_event *event = mtk_crtc->inflight_event;
+	struct drm_pending_vblank_event *event;
 	unsigned long flags;
 
-	if (!event)
-		return;
-	mtk_crtc->inflight_event = NULL;
 	spin_lock_irqsave(&mtk_crtc->base.dev->event_lock, flags);
-	drm_crtc_send_vblank_event(&mtk_crtc->base, event);
-	drm_crtc_vblank_put(&mtk_crtc->base);
+	event = mtk_crtc->inflight_event;
+	if (event) {
+		mtk_crtc->inflight_event = NULL;
+		drm_crtc_send_vblank_event(&mtk_crtc->base, event);
+		drm_crtc_vblank_put(&mtk_crtc->base);
+	}
 	spin_unlock_irqrestore(&mtk_crtc->base.dev->event_lock, flags);
 }
 
@@ -339,24 +354,66 @@ static void mtk_crtc_cmd_mode_convert(struct mtk_crtc *mtk_crtc,
  * long as it is used.
  */
 static void
-mtk_crtc_cmd_cache_fb(struct mtk_crtc *mtk_crtc)
+mtk_crtc_cmd_drain_retire(struct mtk_crtc *mtk_crtc)
+{
+	struct drm_framebuffer *retire[MTK_CMD_FB_RETIRE_MAX];
+	unsigned int cnt, i;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mtk_crtc->cmd_fb_lock, flags);
+	cnt = mtk_crtc->cmd_fb_retire_cnt;
+	for (i = 0; i < cnt; i++) {
+		retire[i] = mtk_crtc->cmd_fb_retire[i];
+		mtk_crtc->cmd_fb_retire[i] = NULL;
+	}
+	mtk_crtc->cmd_fb_retire_cnt = 0;
+	spin_unlock_irqrestore(&mtk_crtc->cmd_fb_lock, flags);
+
+	for (i = 0; i < cnt; i++)
+		drm_framebuffer_put(retire[i]);
+}
+
+static void
+mtk_crtc_cmd_cache_fb(struct mtk_crtc *mtk_crtc,
+		      struct drm_pending_vblank_event *event)
 {
 	struct drm_plane *plane = &mtk_crtc->planes[0];
 	struct drm_framebuffer *fb = NULL, *old;
 	dma_addr_t addr = 0;
+	unsigned int pitch = 0;
+	uint32_t fmt = 0;
+	bool had_event = false;
 	unsigned long flags;
 
 	if (plane->state && plane->state->fb) {
 		fb = plane->state->fb;
 		addr = drm_fb_dma_get_gem_addr(fb, plane->state, 0);
+		pitch = fb->pitches[0];
+		fmt = fb->format->format;
 		drm_framebuffer_get(fb);
+		if (cmd_sync_enable)
+			dma_sync_single_for_device(mtk_crtc->dma_dev, addr,
+						   pitch * fb->height,
+						   DMA_TO_DEVICE);
 	}
 
 	spin_lock_irqsave(&mtk_crtc->cmd_fb_lock, flags);
 	old = mtk_crtc->cmd_fb_cur;
 	mtk_crtc->cmd_fb_cur = fb;
 	mtk_crtc->cmd_fb_cur_addr = addr;
+	mtk_crtc->cmd_fb_cur_pitch = pitch;
+	mtk_crtc->cmd_fb_cur_fmt = fmt;
+	if (event) {
+		spin_lock(&mtk_crtc->base.dev->event_lock);
+		had_event = !!mtk_crtc->event;
+		mtk_crtc->event = event;
+		spin_unlock(&mtk_crtc->base.dev->event_lock);
+	}
 	spin_unlock_irqrestore(&mtk_crtc->cmd_fb_lock, flags);
+
+	if (had_event)
+		drm_err(mtk_crtc->base.dev,
+			"new event while there is still a pending event\n");
 
 	if (old)
 		drm_framebuffer_put(old);
@@ -399,6 +456,26 @@ void mtk_crtc_notify_dsi_te(void)
 		mtk_crtc_te_isr(0, crtc);
 }
 
+void mtk_crtc_set_te_gpio_irq(bool enable);
+void mtk_crtc_set_te_gpio_irq(bool enable)
+{
+	struct mtk_crtc *crtc = READ_ONCE(mtk_dsi_te_crtc);
+	unsigned long flags;
+
+	if (!crtc || crtc->te_irq <= 0)
+		return;
+
+	spin_lock_irqsave(&crtc->cmd_fb_lock, flags);
+	if (!enable && !crtc->te_irq_disabled) {
+		disable_irq_nosync(crtc->te_irq);
+		crtc->te_irq_disabled = true;
+	} else if (enable && crtc->te_irq_disabled) {
+		crtc->te_irq_disabled = false;
+		enable_irq(crtc->te_irq);
+	}
+	spin_unlock_irqrestore(&crtc->cmd_fb_lock, flags);
+}
+
 static u64 mtk_crtc_lat_avg(struct mtk_crtc *mtk_crtc)
 {
 	return mtk_crtc->lat_n ? mtk_crtc->lat_sum_us / mtk_crtc->lat_n : 0;
@@ -420,51 +497,98 @@ static irqreturn_t mtk_crtc_te_isr(int irq, void *data)
 	mtk_crtc->te_count++;
 
 	/*
-	 * Direct-link fast path: fire OVL/MUTEX/DSI directly from the TE ISR
-	 * (~20 us latency instead of 1-3 ms workqueue jitter) so the 15.1 ms
-	 * DSI transfer stays cleanly behind the panel's 16.67 ms refresh.
+	 * Direct-link fast path: check DSI_BUSY before touching OVL/MUTEX,
+	 * read the cached FB directly (no 1-frame workqueue lag), and keep
+	 * a reference on the scanning FB until the next idle TE.
 	 */
 	if (cmd_fast_trigger && !cmd_memory_mode) {
-		drm_crtc_handle_vblank(&mtk_crtc->base);
-		mtk_crtc_complete_inflight_event(mtk_crtc);
-	}
-
-	if (cmd_fast_trigger && !cmd_memory_mode && mtk_crtc->cmd_armed &&
-	    !mtk_crtc->config_updating) {
+		struct mtk_ddp_comp *dsi_comp =
+			mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1];
+		struct drm_framebuffer *fb;
+		dma_addr_t addr;
+		unsigned int pitch;
+		uint32_t fmt;
+		unsigned long flags;
 		int i;
 
-		if (mtk_crtc->cmd_pending_addr &&
-		    (mtk_crtc->cmd_pending_addr != mtk_crtc->cmd_prog_addr ||
-		     mtk_crtc->cmd_pending_pitch != mtk_crtc->cmd_prog_pitch ||
-		     mtk_crtc->cmd_pending_fmt != mtk_crtc->cmd_prog_fmt)) {
-			for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
-				struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+		drm_crtc_handle_vblank(&mtk_crtc->base);
 
-				if (comp->funcs && comp->funcs->scanout_config) {
-					comp->funcs->scanout_config(comp->dev,
-								    mtk_crtc->cmd_pending_addr,
-								    mtk_crtc->cmd_pending_pitch,
-								    mtk_crtc->base.mode.hdisplay,
-								    mtk_crtc->base.mode.vdisplay,
-								    mtk_crtc->cmd_pending_fmt);
-					break;
-				}
-			}
-			mtk_crtc->cmd_prog_addr = mtk_crtc->cmd_pending_addr;
-			mtk_crtc->cmd_prog_pitch = mtk_crtc->cmd_pending_pitch;
-			mtk_crtc->cmd_prog_fmt = mtk_crtc->cmd_pending_fmt;
+		if (mtk_ddp_comp_is_busy(dsi_comp)) {
+			mtk_crtc->w_busy++;
+			return IRQ_HANDLED;
 		}
 
-		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
-			mtk_ddp_comp_pre_trigger(mtk_crtc->ddp_comp[i]);
-		mtk_mutex_enable(mtk_crtc->mutex);
-		mtk_crtc->trig_count++;
-		mtk_ddp_comp_trigger(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
-		if (mtk_crtc->event && !mtk_crtc->inflight_event)
-			mtk_crtc_capture_event(mtk_crtc);
-		mtk_crtc_lat_record(mtk_crtc);
-		mtk_crtc->cmd_last_te = mtk_crtc->te_count;
-		mtk_crtc->cmd_armed = false;
+		/* Previous frame finished scanning out; safe to release it. */
+		mtk_crtc_complete_inflight_event(mtk_crtc);
+
+		spin_lock_irqsave(&mtk_crtc->cmd_fb_lock, flags);
+		fb = mtk_crtc->cmd_fb_cur;
+		addr = mtk_crtc->cmd_fb_cur_addr;
+		pitch = mtk_crtc->cmd_fb_cur_pitch;
+		fmt = mtk_crtc->cmd_fb_cur_fmt;
+		if (fb && addr) {
+			if (fb != mtk_crtc->cmd_fb_scanout) {
+				if (mtk_crtc->cmd_fb_scanout &&
+				    mtk_crtc->cmd_fb_retire_cnt < MTK_CMD_FB_RETIRE_MAX) {
+					mtk_crtc->cmd_fb_retire[mtk_crtc->cmd_fb_retire_cnt++] =
+						mtk_crtc->cmd_fb_scanout;
+					drm_framebuffer_get(fb);
+					mtk_crtc->cmd_fb_scanout = fb;
+				} else if (!mtk_crtc->cmd_fb_scanout) {
+					drm_framebuffer_get(fb);
+					mtk_crtc->cmd_fb_scanout = fb;
+				}
+			}
+			spin_lock(&mtk_crtc->base.dev->event_lock);
+			if (mtk_crtc->event && !mtk_crtc->inflight_event) {
+				mtk_crtc->inflight_event = mtk_crtc->event;
+				mtk_crtc->event = NULL;
+			}
+			spin_unlock(&mtk_crtc->base.dev->event_lock);
+		} else if (mtk_crtc->cmd_fb_scanout &&
+			   mtk_crtc->cmd_fb_retire_cnt < MTK_CMD_FB_RETIRE_MAX) {
+			mtk_crtc->cmd_fb_retire[mtk_crtc->cmd_fb_retire_cnt++] =
+				mtk_crtc->cmd_fb_scanout;
+			mtk_crtc->cmd_fb_scanout = NULL;
+		}
+		spin_unlock_irqrestore(&mtk_crtc->cmd_fb_lock, flags);
+
+		if (fb && addr) {
+			if (addr != mtk_crtc->cmd_prog_addr ||
+			    pitch != mtk_crtc->cmd_prog_pitch ||
+			    fmt != mtk_crtc->cmd_prog_fmt) {
+				for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+					struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+					if (comp->funcs && comp->funcs->scanout_config) {
+						comp->funcs->scanout_config(comp->dev,
+									    addr,
+									    pitch,
+									    mtk_crtc->base.mode.hdisplay,
+									    mtk_crtc->base.mode.vdisplay,
+									    fmt);
+						break;
+					}
+				}
+				mtk_crtc->cmd_prog_addr = addr;
+				mtk_crtc->cmd_prog_pitch = pitch;
+				mtk_crtc->cmd_prog_fmt = fmt;
+			}
+
+			for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+				mtk_ddp_comp_pre_trigger(mtk_crtc->ddp_comp[i]);
+			mtk_mutex_enable(mtk_crtc->mutex);
+			mtk_crtc->trig_count++;
+			mtk_ddp_comp_trigger(dsi_comp);
+			mtk_crtc_lat_record(mtk_crtc);
+			mtk_crtc->cmd_last_te = mtk_crtc->te_count;
+		} else {
+			mtk_crtc->w_nofb++;
+			mtk_crtc_finish_page_flip(mtk_crtc);
+		}
+
+		schedule_delayed_work(&mtk_crtc->cmd_mode_work, 0);
+		return IRQ_HANDLED;
 	}
 
 	/*
@@ -536,6 +660,25 @@ static void mtk_crtc_cmd_mode_work(struct work_struct *work)
 
 		if (wlat > mtk_crtc->wlat_max_us)
 			mtk_crtc->wlat_max_us = wlat;
+	}
+
+	/*
+	 * Direct-link TE mode is driven entirely from mtk_crtc_te_isr().
+	 * The worker only drains retired framebuffer references and logs stats.
+	 */
+	if (cmd_fast_trigger && !cmd_memory_mode && mtk_crtc->te_mode) {
+		mtk_crtc_cmd_drain_retire(mtk_crtc);
+		if (!(mtk_crtc->work_count % 120))
+			dev_info(mtk_crtc->base.dev->dev,
+				 "te=%llu work=%llu trig=%llu busy=%llu nofb=%llu upd=%llu maxms=%llu avgms=%llu syncms=%llu cfgms=%llu tailms=%llu latn=%llu latmax=%llu latus=%llu wlatmax=%llu isr=%llu\n",
+				 mtk_crtc->te_count, mtk_crtc->work_count,
+				 mtk_crtc->trig_count, mtk_crtc->w_busy,
+				 mtk_crtc->w_nofb, mtk_crtc->w_upd, mtk_crtc->w_maxms,
+				 mtk_crtc->w_sum_ms / mtk_crtc->work_count,
+				 mtk_crtc->w_sync_ms / mtk_crtc->work_count,
+				 mtk_crtc->w_cfg_ms / mtk_crtc->work_count,
+				 mtk_crtc->w_tail_ms / mtk_crtc->work_count, mtk_crtc->lat_n, mtk_crtc->lat_max_us, mtk_crtc_lat_avg(mtk_crtc), mtk_crtc->wlat_max_us, mtk_crtc->isr_trig);
+		return;
 	}
 
 	/* Do not touch the pipeline while an atomic commit is applying. */
@@ -892,13 +1035,21 @@ static void mtk_crtc_destroy(struct drm_crtc *crtc)
 	 */
 	if (mtk_crtc->te_irq > 0) {
 		mtk_crtc->te_mode = false;
-		disable_irq(mtk_crtc->te_irq);
+		WRITE_ONCE(mtk_dsi_te_crtc, NULL);
+		if (!mtk_crtc->te_irq_disabled)
+			disable_irq(mtk_crtc->te_irq);
 		devm_free_irq(mtk_crtc->te_dev, mtk_crtc->te_irq, mtk_crtc);
 		mtk_crtc->te_irq = -1;
 	}
 	if (mtk_crtc->te_gpio) {
 		gpiod_put(mtk_crtc->te_gpio);
 		mtk_crtc->te_gpio = NULL;
+	}
+
+	mtk_crtc_cmd_drain_retire(mtk_crtc);
+	if (mtk_crtc->cmd_fb_scanout) {
+		drm_framebuffer_put(mtk_crtc->cmd_fb_scanout);
+		mtk_crtc->cmd_fb_scanout = NULL;
 	}
 
 	if (mtk_crtc->cmd_fb_cur) {
@@ -1467,6 +1618,9 @@ static int mtk_crtc_enable_vblank(struct drm_crtc *crtc)
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
 
+	if (mtk_crtc->te_mode)
+		return 0;
+
 	mtk_ddp_comp_enable_vblank(comp);
 
 	return 0;
@@ -1476,6 +1630,9 @@ static void mtk_crtc_disable_vblank(struct drm_crtc *crtc)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
+
+	if (mtk_crtc->te_mode)
+		return;
 
 	mtk_ddp_comp_disable_vblank(comp);
 }
@@ -1651,9 +1808,26 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	if (system_state == SYSTEM_RUNNING)
 		drm_crtc_wait_one_vblank(crtc);
 
+	mtk_crtc_complete_inflight_event(mtk_crtc);
 	drm_crtc_vblank_off(crtc);
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
 	mtk_ddp_comp_power_off(comp);
+
+	mtk_crtc->cmd_prog_addr = 0;
+	mtk_crtc->cmd_prog_pitch = 0;
+	mtk_crtc->cmd_prog_fmt = 0;
+	{
+		struct drm_framebuffer *scanout;
+		unsigned long flags;
+
+		spin_lock_irqsave(&mtk_crtc->cmd_fb_lock, flags);
+		scanout = mtk_crtc->cmd_fb_scanout;
+		mtk_crtc->cmd_fb_scanout = NULL;
+		spin_unlock_irqrestore(&mtk_crtc->cmd_fb_lock, flags);
+		if (scanout)
+			drm_framebuffer_put(scanout);
+	}
+	mtk_crtc_cmd_drain_retire(mtk_crtc);
 
 	mtk_crtc->enabled = false;
 }
@@ -1676,24 +1850,16 @@ static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
 									  crtc);
 	struct mtk_crtc_state *mtk_crtc_state = to_mtk_crtc_state(crtc_state);
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
-	struct drm_device *dev = mtk_crtc->base.dev;
-	unsigned long flags;
-
-	mtk_crtc_cmd_cache_fb(mtk_crtc);
-
-	if (mtk_crtc->event && mtk_crtc_state->base.event)
-		drm_err(dev, "new event while there is still a pending event\n");
+	struct drm_pending_vblank_event *event = NULL;
 
 	if (mtk_crtc_state->base.event) {
-		mtk_crtc_state->base.event->pipe = drm_crtc_index(crtc);
+		event = mtk_crtc_state->base.event;
+		event->pipe = drm_crtc_index(crtc);
 		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
-
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		mtk_crtc->event = mtk_crtc_state->base.event;
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-
 		mtk_crtc_state->base.event = NULL;
 	}
+
+	mtk_crtc_cmd_cache_fb(mtk_crtc, event);
 }
 
 static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,

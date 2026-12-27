@@ -290,8 +290,8 @@ void mtk_ovl_pre_trigger(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
-	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_RST);
-	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_RST);
+	writel(0x1, ovl->regs + DISP_REG_OVL_RST);
+	writel(0x0, ovl->regs + DISP_REG_OVL_RST);
 }
 
 void mtk_ovl_stop(struct device *dev)
@@ -367,30 +367,43 @@ void mtk_ovl_set_scanout(struct device *dev, dma_addr_t addr,
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 	u32 con = mtk_ovl_scanout_con(ovl, format);
+	unsigned int gmc_thrshd_l, gmc_thrshd_h, gmc_value;
 	unsigned int i = 0;
 
 	/* Keep DATAPATH_CON clean (no OVL_BGCLR_SEL_IN) and enable Layer 0 only */
 	writel_relaxed(OVL_LAYER_SMI_ID_EN | OVL_GCLAST_EN | OVL_OUTPUT_CLAMP,
 		       ovl->regs + DISP_REG_OVL_DATAPATH_CON);
-	{
-		mtk_ddp_write_relaxed(NULL, con, &ovl->cmdq_reg, ovl->regs,
-				      DISP_REG_OVL_CON(i));
-		mtk_ddp_write_relaxed(NULL,
-				      (pitch & GENMASK(15, 0)) | OVL_CONST_BLEND,
-				      &ovl->cmdq_reg, ovl->regs,
-				      DISP_REG_OVL_PITCH(i));
-		mtk_ddp_write_relaxed(NULL, (height << 16) | width,
-				      &ovl->cmdq_reg, ovl->regs,
-				      DISP_REG_OVL_SRC_SIZE(i));
-		mtk_ddp_write_relaxed(NULL, 0, &ovl->cmdq_reg, ovl->regs,
-				      DISP_REG_OVL_OFFSET(i));
-		mtk_ddp_write_relaxed(NULL, lower_32_bits(addr), &ovl->cmdq_reg,
-				      ovl->regs, DISP_REG_OVL_ADDR(ovl, i));
-		mtk_ddp_write_relaxed(NULL, 0x1, &ovl->cmdq_reg, ovl->regs,
-				      DISP_REG_OVL_RDMA_CTRL(i));
-		writel_relaxed(BIT(0), ovl->regs + DISP_REG_OVL_SRC_CON);
-	}
-	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_EN);
+
+	gmc_thrshd_l = GMC_THRESHOLD_LOW >>
+		       (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
+	gmc_thrshd_h = GMC_THRESHOLD_HIGH >>
+		       (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
+	if (ovl->data->gmc_bits == 10)
+		gmc_value = gmc_thrshd_h | (gmc_thrshd_h << 16);
+	else
+		gmc_value = gmc_thrshd_l | (gmc_thrshd_l << 8) |
+			    (gmc_thrshd_h << 16) | (gmc_thrshd_h << 24);
+
+	mtk_ddp_write_relaxed(NULL, con, &ovl->cmdq_reg, ovl->regs,
+			      DISP_REG_OVL_CON(i));
+	mtk_ddp_write_relaxed(NULL,
+			      (pitch & GENMASK(15, 0)) | OVL_CONST_BLEND,
+			      &ovl->cmdq_reg, ovl->regs,
+			      DISP_REG_OVL_PITCH(i));
+	mtk_ddp_write_relaxed(NULL, (height << 16) | width,
+			      &ovl->cmdq_reg, ovl->regs,
+			      DISP_REG_OVL_SRC_SIZE(i));
+	mtk_ddp_write_relaxed(NULL, 0, &ovl->cmdq_reg, ovl->regs,
+			      DISP_REG_OVL_OFFSET(i));
+	mtk_ddp_write_relaxed(NULL, lower_32_bits(addr), &ovl->cmdq_reg,
+			      ovl->regs, DISP_REG_OVL_ADDR(ovl, i));
+	mtk_ddp_write_relaxed(NULL, gmc_value, &ovl->cmdq_reg,
+			      ovl->regs, DISP_REG_OVL_RDMA_GMC(i));
+	mtk_ddp_write_relaxed(NULL, 0x1, &ovl->cmdq_reg, ovl->regs,
+			      DISP_REG_OVL_RDMA_CTRL(i));
+	writel_relaxed(BIT(0), ovl->regs + DISP_REG_OVL_SRC_CON);
+	wmb();
+	writel(0x1, ovl->regs + DISP_REG_OVL_EN);
 }
 
 void mtk_ovl_config(struct device *dev, unsigned int w,

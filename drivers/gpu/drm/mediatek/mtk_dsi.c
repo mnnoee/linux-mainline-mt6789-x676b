@@ -69,6 +69,7 @@ static void mtk_dsi_set_gpio83_mode(u32 mode)
 }
 
 extern void mtk_crtc_notify_dsi_te(void);
+extern void mtk_crtc_set_te_gpio_irq(bool enable);
 
 static unsigned int dsi_data_rate_mbps;
 module_param(dsi_data_rate_mbps, uint, 0644);
@@ -714,9 +715,17 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
 
 	raw_st = readl(dsi->regs + DSI_INTSTA);
 	te_st = raw_st & (TE_RDY_INT_FLAG | EXT_TE_RDY_INT_FLAG);
-	if (dsi->driver_data->poll_cmd_done && hw_te_mode && te_st) {
+	if (dsi->driver_data->poll_cmd_done &&
+	    (hw_te_mode || READ_ONCE(hw_te_active)) && te_st) {
 		writel(~(te_st | (raw_st & CMD_DONE_INT_FLAG)),
 		       dsi->regs + DSI_INTSTA);
+		if (!hw_te_mode && READ_ONCE(hw_te_active)) {
+			mtk_dsi_set_gpio83_mode(0);
+			WRITE_ONCE(hw_te_active, false);
+			mtk_crtc_set_te_gpio_irq(true);
+			dev_info(dsi->host.dev, "hw_te_mode OFF: GPIO83=func0\n");
+			return IRQ_HANDLED;
+		}
 		mtk_crtc_notify_dsi_te();
 		return IRQ_HANDLED;
 	}
@@ -945,6 +954,11 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 		writel(0, dsi->regs + DSI_INTEN);
 		writel(0, dsi->regs + DSI_INTSTA);
 		writel(0, dsi->regs + dsi->driver_data->reg_cmdq_off);
+		if (READ_ONCE(hw_te_active)) {
+			mtk_dsi_set_gpio83_mode(0);
+			WRITE_ONCE(hw_te_active, false);
+			mtk_crtc_set_te_gpio_irq(true);
+		}
 		clk_disable_unprepare(dsi->engine_clk);
 		clk_disable_unprepare(dsi->digital_clk);
 		phy_power_off(dsi->phy);
@@ -1109,6 +1123,9 @@ bool mtk_dsi_ddp_is_busy(struct device *dev)
 {
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);
 
+	if (dsi->driver_data->poll_cmd_done && hw_te_mode)
+		return !!(readl(dsi->regs + DSI_INTSTA) & DSI_BUSY);
+
 	if (cmd_vendor_trigger || cmd_vendor_trigger_norst)
 		return false;
 
@@ -1127,14 +1144,16 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 		return;
 
 	if (dsi->driver_data->poll_cmd_done && hw_te_mode) {
-		if (!hw_te_active) {
+		if (!READ_ONCE(hw_te_active)) {
 			mtk_dsi_set_gpio83_mode(1); /* DSI_TE */
 			writel(0, dsi->regs + DSI_FRAME_TRIG);
 			writel(0x09000000, dsi->regs + DSI_CON_CTRL);
 			writel(0x0001023c, dsi->regs + DSI_TXRX_CTRL);
-			writel(0x00005004, dsi->regs + DSI_INTEN);
-			hw_te_active = true;
-			dev_info(dev, "hw_te_mode ON: GPIO83=func1 CON=0x09000000 TXRX=0x1023c TRIG=0 INTEN=0x5004\n");
+			writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
+			WRITE_ONCE(hw_te_active, true);
+			mtk_crtc_set_te_gpio_irq(false);
+			dev_info(dev, "hw_te_mode ON: GPIO83=func1 CON=0x09000000 TXRX=0x1023c TRIG=0 INTEN=0x%lx\n",
+				 TE_RDY_INT_FLAG);
 		}
 		if (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY)
 			return;
@@ -1144,9 +1163,10 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 		writel(0, dsi->regs + DSI_START);
 		writel(1, dsi->regs + DSI_START);
 		return;
-	} else if (hw_te_active) {
+	} else if (READ_ONCE(hw_te_active)) {
 		mtk_dsi_set_gpio83_mode(0); /* GPIO for mt-eint 83 */
-		hw_te_active = false;
+		WRITE_ONCE(hw_te_active, false);
+		mtk_crtc_set_te_gpio_irq(true);
 		dev_info(dev, "hw_te_mode OFF: GPIO83=func0\n");
 	}
 
