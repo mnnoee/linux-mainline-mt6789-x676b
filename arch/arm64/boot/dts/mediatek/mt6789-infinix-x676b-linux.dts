@@ -382,8 +382,8 @@
 			power-domains = <&pmu 0x0a>;
 		};
 
-		/* DISP LARB0 (OVL0) and LARB1 (RDMA0), explicit phandles > 0x2f4. */
-		smi@14003000 {
+		/* DISP LARB0 (OVL0) and LARB1 (RDMA0). */
+		smi_larb0: smi@14003000 {
 			compatible = "mediatek,mt6789-smi-larb";
 			reg = <0x14003000 0x1000>;
 			mediatek,smi = <&smi_common_disp>;
@@ -392,10 +392,9 @@
 			clocks = <&mmsys 0x0a>, <&mmsys 0x0f>,
 				 <&mmsys 0x13>, <&mmsys 0x14>;
 			clock-names = "apb", "smi", "gals0", "gals1";
-			phandle = <0x2f5>;
 		};
 
-		smi@14004000 {
+		smi_larb1: smi@14004000 {
 			compatible = "mediatek,mt6789-smi-larb";
 			reg = <0x14004000 0x1000>;
 			mediatek,smi = <&smi_common_disp>;
@@ -404,7 +403,6 @@
 			clocks = <&mmsys 0x0a>, <&mmsys 0x0f>,
 				 <&mmsys 0x13>, <&mmsys 0x14>;
 			clock-names = "apb", "smi", "gals0", "gals1";
-			phandle = <0x2f6>;
 		};
 
 		larb4: smi@1602e000 {
@@ -425,11 +423,12 @@
 				     <0x00 0x131 0x04 0x00>,
 				     <0x00 0x132 0x04 0x00>,
 				     <0x00 0x133 0x04 0x00>;
-			mediatek,larbs = <&larb4 0x2f3 0x2f5 0x2f6 0x2f8>;
+			mediatek,larbs = <&larb4 0x2f3 &smi_larb0 &smi_larb1 0x2f8>;
 			power-domains = <&pmu 0x0a>;
 			clocks = <&mmsys 0x14>;
 			clock-names = "bclk";
 			#iommu-cells = <0x01>;
+			phandle = <0x77>;
 		};
 
 
@@ -1577,8 +1576,8 @@
 			compatible = "mediatek,mt6789-disp-mutex";
 			reg = <0x14001000 0x1000>;
 			interrupts = <0x00 0x11d 0x04 0x00>;
-			power-domains = <0x23 0x0a>;
-			clocks = <0x40 0x00>;
+			power-domains = <&pmu 0x0a>;
+			clocks = <&mmsys 0x00>;
 			status = "okay";
 		};
 
@@ -1586,10 +1585,10 @@
 			compatible = "mediatek,mt6789-disp-ovl";
 			reg = <0x14005000 0x1000>;
 			interrupts = <0x00 0x11f 0x04 0x00>;
-			power-domains = <0x23 0x0a>;
-			clocks = <0x40 0x02>;
+			power-domains = <&pmu 0x0a>;
+			clocks = <&mmsys 0x02>;
 			/* LARB0: OVL_RDMA0 (port 2) + OVL_RDMA0_HDR (port 1) */
-			iommus = <0x77 0x02>, <0x77 0x01>;
+			iommus = <&iommu 0x02>, <&iommu 0x01>;
 			status = "okay";
 		};
 
@@ -1597,11 +1596,11 @@
 			compatible = "mediatek,mt6789-disp-rdma";
 			reg = <0x14007000 0x1000>;
 			interrupts = <0x00 0x121 0x04 0x00>;
-			power-domains = <0x23 0x0a>;
-			clocks = <0x40 0x03>;
+			power-domains = <&pmu 0x0a>;
+			clocks = <&mmsys 0x03>;
 			mediatek,rdma-fifo-size = <0xbf60>;
-			/* LARB1: DISP_RDMA0 (port 2), phandle 0x77 = 14016000.iommu */
-			iommus = <0x77 0x22>;
+			/* LARB1: DISP_RDMA0 (port 2) */
+			iommus = <&iommu 0x22>;
 			status = "okay";
 		};
 
@@ -1609,8 +1608,8 @@
 			compatible = "mediatek,mt6789-disp-dither";
 			reg = <0x1400f000 0x1000>;
 			interrupts = <0x00 0x129 0x04 0x00>;
-			power-domains = <0x23 0x0a>;
-			clocks = <0x40 0x0e>;
+			power-domains = <&pmu 0x0a>;
+			clocks = <&mmsys 0x0e>;
 			status = "okay";
 
 			ports {
@@ -1620,15 +1619,14 @@
 				port@0 {
 					reg = <0x00>;
 
-					endpoint {
-						remote-endpoint = <0x41>;
-						phandle = <0x44>;
+					dither0_out: endpoint {
+						remote-endpoint = <&dsi0_in>;
 					};
 				};
 			};
 		};
 
-		dsi-phy@11f60000 {
+		mipi_tx0: dsi-phy@11f60000 {
 			compatible = "mediatek,mt6789-mipi-tx", "mediatek,mt8183-mipi-tx";
 			reg = <0x11f60000 0x1000>;
 			clocks = <0x0e>;
@@ -1636,20 +1634,20 @@
 			#phy-cells = <0x00>;
 			clock-output-names = "mipi_tx0_pll";
 			status = "okay";
-			phandle = <0x42>;
 		};
 
+		/* Board-specific DSI0 / panel properties */
 		dsi@14013000 {
 			compatible = "mediatek,mt6789-dsi";
 			pinctrl-names = "default";
-			pinctrl-0 = <0x300>;
+			pinctrl-0 = <&dsi_te_pins>;
 			mediatek,data-rate-mbps = <1120>;
 			reg = <0x14013000 0x1000>;
 			interrupts = <0x00 0x12d 0x04 0x00>;
-			power-domains = <0x23 0x0a>;
-			clocks = <0x40 0x10 0x40 0x15 0x42>;
+			power-domains = <&pmu 0x0a>;
+			clocks = <&mmsys 0x10>, <&mmsys 0x15>, <&mipi_tx0>;
 			clock-names = "engine", "digital", "hs";
-			phys = <0x42>;
+			phys = <&mipi_tx0>;
 			phy-names = "dphy";
 			#address-cells = <0x01>;
 			#size-cells = <0x00>;
@@ -1658,17 +1656,16 @@
 			panel@0 {
 				compatible = "ilitek,ili7835";
 				reg = <0x00>;
-				reset-gpios = <0x0d 0x55 0x00>;
-				bias-gpios = <0x0d 0x40 0x00>;
+				reset-gpios = <&pio 0x55 0x00>;
+				bias-gpios = <&pio 0x40 0x00>;
 
 				port {
 					#address-cells = <0x01>;
 					#size-cells = <0x00>;
 
-					endpoint@0 {
+					panel_in: endpoint@0 {
 						reg = <0x00>;
-						remote-endpoint = <0x43>;
-						phandle = <0x45>;
+						remote-endpoint = <&dsi0_out>;
 					};
 				};
 			};
@@ -1682,10 +1679,9 @@
 					#size-cells = <0x00>;
 					reg = <0x00>;
 
-					endpoint@0 {
+					dsi0_in: endpoint@0 {
 						reg = <0x00>;
-						remote-endpoint = <0x44>;
-						phandle = <0x41>;
+						remote-endpoint = <&dither0_out>;
 					};
 				};
 
@@ -1694,10 +1690,9 @@
 					#size-cells = <0x00>;
 					reg = <0x01>;
 
-					endpoint@0 {
+					dsi0_out: endpoint@0 {
 						reg = <0x00>;
-						remote-endpoint = <0x45>;
-						phandle = <0x43>;
+						remote-endpoint = <&panel_in>;
 					};
 				};
 			};
@@ -1905,8 +1900,6 @@
 			};
 
 			dsi_te_pins: dsi-te-pins {
-				phandle = <0x300>;
-
 				pins-te {
 					pinmux = <0x5301>; /* GPIO83 FUNC1: DSI_TE */
 				};
