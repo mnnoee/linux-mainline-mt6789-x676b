@@ -23,6 +23,8 @@
 
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
+#include "x676b_battery_api.h"
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -107,6 +109,8 @@ struct hl7138_chip {
 	struct device *dev;
 	struct regmap *regmap;
 	struct mutex adc_lock;
+	unsigned long adc_cache_jiffies[HL7138_ADC_CH_MAX];
+	int adc_cache_val[HL7138_ADC_CH_MAX];
 	struct power_supply *psy;
 	struct dentry *debugfs;
 	int irq;
@@ -146,41 +150,110 @@ static int hl7138_read_adc_raw(struct hl7138_chip *chip, u8 reg, int *raw)
  * Returns: uV for voltage channels, uA for current channels, tenths of
  * degree Celsius for TDIE (power_supply convention).
  */
+static struct hl7138_chip *hl7138_instance;
+
 static int hl7138_get_adc(struct hl7138_chip *chip, enum hl7138_adc_chan ch,
 			  int *val)
 {
-	int raw;
+	int raw, v;
 	int ret;
 
 	mutex_lock(&chip->adc_lock);
+	if (chip->adc_cache_jiffies[ch] &&
+	    time_before(jiffies, chip->adc_cache_jiffies[ch] +
+				 msecs_to_jiffies(1000))) {
+		*val = chip->adc_cache_val[ch];
+		mutex_unlock(&chip->adc_lock);
+		return 0;
+	}
 	ret = hl7138_read_adc_raw(chip, hl7138_adc_regs[ch], &raw);
-	mutex_unlock(&chip->adc_lock);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&chip->adc_lock);
 		return ret;
+	}
 
 	switch (ch) {
 	case HL7138_ADC_CH_VBUS:
-		*val = raw * 4000;
+		v = raw * 4000;
 		break;
 	case HL7138_ADC_CH_IBUS:
-		*val = raw * 1100;
+		v = raw * 1100;
 		break;
 	case HL7138_ADC_CH_VBAT:
 	case HL7138_ADC_CH_VOUT:
-		*val = raw * 1250;
+		v = raw * 1250;
 		break;
 	case HL7138_ADC_CH_IBAT:
-		*val = raw * 2200;
+		v = raw * 2200;
 		break;
 	case HL7138_ADC_CH_TDIE:
-		*val = raw * 625 / 10000 * 10; /* °C -> tenths */
+		v = raw * 625 / 10000 * 10; /* °C -> tenths */
 		break;
 	default:
+		mutex_unlock(&chip->adc_lock);
 		return -EINVAL;
 	}
 
+	chip->adc_cache_val[ch] = v;
+	chip->adc_cache_jiffies[ch] = jiffies ?: 1;
+	*val = v;
+	mutex_unlock(&chip->adc_lock);
 	return 0;
 }
+
+int hl7138_read_vbus_uv(int *uv)
+{
+	struct hl7138_chip *chip = READ_ONCE(hl7138_instance);
+
+	if (!chip || !uv)
+		return -ENODEV;
+	return hl7138_get_adc(chip, HL7138_ADC_CH_VBUS, uv);
+}
+EXPORT_SYMBOL_GPL(hl7138_read_vbus_uv);
+
+int hl7138_read_vbat_uv(int *uv)
+{
+	struct hl7138_chip *chip = READ_ONCE(hl7138_instance);
+
+	if (!chip || !uv)
+		return -ENODEV;
+	return hl7138_get_adc(chip, HL7138_ADC_CH_VBAT, uv);
+}
+EXPORT_SYMBOL_GPL(hl7138_read_vbat_uv);
+
+int hl7138_read_tdie_c(int *temp_c)
+{
+	struct hl7138_chip *chip = READ_ONCE(hl7138_instance);
+	int tenths, ret;
+
+	if (!chip || !temp_c)
+		return -ENODEV;
+	ret = hl7138_get_adc(chip, HL7138_ADC_CH_TDIE, &tenths);
+	if (ret)
+		return ret;
+	if (tenths == 0)
+		return -ENODATA;
+	*temp_c = tenths / 10;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(hl7138_read_tdie_c);
+
+int hl7138_read_fault(bool *fault)
+{
+	struct hl7138_chip *chip = READ_ONCE(hl7138_instance);
+	unsigned int a = 0, b = 0;
+	int ra, rb;
+
+	if (!chip || !fault)
+		return -ENODEV;
+	ra = regmap_read(chip->regmap, HL7138_REG_STATUS_A, &a);
+	rb = regmap_read(chip->regmap, HL7138_REG_STATUS_B, &b);
+	if (ra || rb)
+		return ra ? ra : rb;
+	*fault = (a || b);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(hl7138_read_fault);
 
 static bool allow_dpdm_writes;
 module_param(allow_dpdm_writes, bool, 0444);
@@ -255,108 +328,6 @@ static ssize_t hl7138_dpdm_write(struct file *file, const char __user *buf,
 		return -EIO;
 	return len;
 }
-
-/*
- * QC2.0 (HVDCP20) request. Levels per QC2.0 spec:
- *   5 V: DP=0.6V, DM=0V   9 V: DP=3.3V, DM=0.6V
- *  12 V: DP=0.6V, DM=0.6V
- * Disabled unless allow_qc=1 and the HL7138 die is below 60 C. It is a
- * bring-up primitive only: battery/PCB temperature gates live in
- * x676b_fc and are NOT checked here, so this must not be used in
- * production until that integration exists.
- */
-static bool allow_qc;
-module_param(allow_qc, bool, 0444);
-MODULE_PARM_DESC(allow_qc, "Allow QC2.0 DPDM requests (bring-up only)");
-
-static int hl7138_qc_set(struct hl7138_chip *chip, unsigned int mv)
-{
-	u8 dp, dm;
-	int tdie, vbus, ret, i;
-
-	if (!allow_qc)
-		return -EPERM;
-
-	ret = hl7138_get_adc(chip, HL7138_ADC_CH_TDIE, &tdie);
-	tdie /= 10;
-	if (ret || tdie > 60)
-		return -EPERM;
-
-	switch (mv) {
-	case 5000: dp = 2; dm = 1; break;
-	case 9000: dp = 3; dm = 2; break;
-	case 12000: dp = 2; dm = 2; break;
-	default: return -EINVAL;
-	}
-
-	ret = hl7138_set_dp_dm(chip, dp, dm, false);
-	if (ret)
-		return ret;
-
-	/* QC2.0 requires ~1.25 s before the adapter moves. */
-	msleep(1300);
-
-	for (i = 0; i < 5; i++) {
-		ret = hl7138_get_adc(chip, HL7138_ADC_CH_VBUS, &vbus);
-		if (ret)
-			break;
-		if (vbus > mv - 1000000 && vbus < mv + 1000000)
-			return 0;
-		msleep(100);
-	}
-	hl7138_set_dp_dm(chip, 0, 0, false);
-	return -EIO;
-}
-
-static int hl7138_qc_show(struct seq_file *s, void *unused)
-{
-	struct hl7138_chip *chip = s->private;
-	int vbus = -1, tdie = -1;
-
-	hl7138_get_adc(chip, HL7138_ADC_CH_VBUS, &vbus);
-	hl7138_get_adc(chip, HL7138_ADC_CH_TDIE, &tdie);
-	seq_printf(s, "allow_qc=%d vbus=%d tdie=%d\n",
-		   allow_qc, vbus, tdie);
-	return 0;
-}
-
-static ssize_t hl7138_qc_write(struct file *file, const char __user *buf,
-			       size_t len, loff_t *ppos)
-{
-	struct seq_file *s = file->private_data;
-	struct hl7138_chip *chip = s->private;
-	char kbuf[8];
-	unsigned int mv;
-
-	if (len >= sizeof(kbuf))
-		return -EINVAL;
-	if (copy_from_user(kbuf, buf, len))
-		return -EFAULT;
-	kbuf[len] = '\0';
-	if (sscanf(kbuf, "%u", &mv) != 1)
-		return -EINVAL;
-
-	if (mv == 0) {
-		if (!allow_qc)
-			return -EPERM;
-		return hl7138_set_dp_dm(chip, 0, 0, false) ? -EIO : len;
-	}
-	return hl7138_qc_set(chip, mv) ? -EIO : len;
-}
-
-static int hl7138_qc_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, hl7138_qc_show, inode->i_private);
-}
-
-static const struct file_operations hl7138_qc_fops = {
-	.owner = THIS_MODULE,
-	.open = hl7138_qc_open,
-	.read = seq_read,
-	.write = hl7138_qc_write,
-	.llseek = seq_lseek,
-	.release = single_release,
-};
 
 static int hl7138_dpdm_open(struct inode *inode, struct file *file)
 {
@@ -632,9 +603,8 @@ static int hl7138_probe(struct i2c_client *client)
 	if (!IS_ERR_OR_NULL(chip->debugfs))
 		debugfs_create_file("dpdm", 0444, chip->debugfs, chip,
 				    &hl7138_dpdm_fops);
-	if (!IS_ERR_OR_NULL(chip->debugfs))
-		debugfs_create_file("qc", 0644, chip->debugfs, chip,
-				    &hl7138_qc_fops);
+
+	WRITE_ONCE(hl7138_instance, chip);
 
 	if (chip->protections_applied) {
 		ret = hl7138_apply_protections(chip);
@@ -669,6 +639,7 @@ static void hl7138_remove(struct i2c_client *client)
 {
 	struct hl7138_chip *chip = i2c_get_clientdata(client);
 
+	WRITE_ONCE(hl7138_instance, NULL);
 	debugfs_remove_recursive(chip->debugfs);
 }
 

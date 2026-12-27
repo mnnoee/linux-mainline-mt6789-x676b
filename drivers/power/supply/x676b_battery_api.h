@@ -29,6 +29,12 @@ int x676b_fgadc_read_voltage_uv(int *uv);
 int x676b_fc_get_voltage_uv(int *uv);
 int x676b_fc_get_temp_c(int *temp_c);
 
+/* HL7138 charge-pump ADC and fault status API. */
+int hl7138_read_vbus_uv(int *uv);
+int hl7138_read_vbat_uv(int *uv);
+int hl7138_read_tdie_c(int *temp_c);
+int hl7138_read_fault(bool *fault);
+
 /*
  * Optional provider registered by x676b_battery_algo.  The registration
  * point lives in x676b_fc and uses a callback instead of exported algo

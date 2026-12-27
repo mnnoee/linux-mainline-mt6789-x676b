@@ -301,57 +301,21 @@ static int x676b_read_pcb_temp(struct x676b_fc *fc, int *temp_c)
 
 static int x676b_read_tdie(struct x676b_fc *fc, int *temp_c)
 {
-	struct power_supply *psy;
-	union power_supply_propval val;
-	int ret;
-
-	psy = power_supply_get_by_name("hl7138");
-	if (!psy)
-		return -ENODEV;
-
-	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP, &val);
-	power_supply_put(psy);
-	if (ret)
-		return ret;
-
-	/*
-	 * The HL7138 is VBUS-powered: without VBUS its die temperature reads
-	 * back as zero, which must not be mistaken for a valid 0 C sample.
-	 */
-	if (val.intval == 0)
-		return -ENODATA;
-
-	*temp_c = val.intval / 10; /* tenths -> C */
-	return 0;
-}
-
-
-static int x676b_rd55(struct x676b_fc *fc, u8 reg, u8 *val)
-{
-	struct i2c_msg m[2] = {
-		{ .addr = 0x55, .flags = 0, .len = 1, .buf = &reg },
-		{ .addr = 0x55, .flags = I2C_M_RD, .len = 1, .buf = val },
-	};
-
-	if (!fc->adap)
-		return -ENODEV;
-	return i2c_transfer(fc->adap, m, 2) == 2 ? 0 : -EIO;
+	return hl7138_read_tdie_c(temp_c);
 }
 
 /* STATUS_A (0x05) and STATUS_B (0x06): any non-zero bit is a fault. */
 static bool x676b_fc_fault(struct x676b_fc *fc)
 {
-	u8 a = 0, b = 0;
-	int ra, rb;
+	bool fault = false;
+	int ret;
 
-	ra = x676b_rd55(fc, 0x05, &a);
-	rb = x676b_rd55(fc, 0x06, &b);
-	if (ra || rb) {
-		dev_warn_ratelimited(fc->dev, "fault read %d/%d (a=%02x b=%02x)\n",
-				     ra, rb, a, b);
+	ret = hl7138_read_fault(&fault);
+	if (ret) {
+		dev_warn_ratelimited(fc->dev, "fault read %d\n", ret);
 		return true;
 	}
-	return a || b;
+	return fault;
 }
 
 static void x676b_cc_hot_swap_reanchor(struct x676b_fc *fc);
@@ -587,6 +551,8 @@ static void x676b_qc_park_locked(struct x676b_fc *fc)
 		gpiod_set_value_cansleep(fc->qc_dp, 0);
 	x676b_qc_wr(fc, 0x4e, 0x00);
 	x676b_qc_wr(fc, 0x4f, 0x00);
+	x676b_qc_wr(fc, 0xa0, 0x00);
+	x676b_qc_wr(fc, 0xa1, 0x00);
 }
 
 /* Sequences per tc_rt9471.c (Transsion, GPL-2.0-only). */
@@ -635,8 +601,13 @@ static int __x676b_qc_set_locked(struct x676b_fc *fc, int mv)
 		ret = -EINVAL;
 		break;
 	}
-	if (ret)
+	if (ret) {
+		x676b_qc_wr(fc, 0xa0, 0x00);
+		x676b_qc_wr(fc, 0xa1, 0x00);
 		return ret;
+	}
+	x676b_qc_wr(fc, 0xa0, 0x00);
+	x676b_qc_wr(fc, 0xa1, 0x00);
 	msleep(1300);
 	/* A 5 V request is the neutral state, not HV ownership. */
 	fc->proto = (mv == 5000) ? X676B_IO_NONE : X676B_IO_QC;
@@ -656,62 +627,9 @@ static int x676b_qc_set(struct x676b_fc *fc, int mv)
 
 
 
-static const int ocv_t[5] = { 50, 25, 10, 0, -10 };
-static const int ocv_v[5][11] = {
-	{ 2815, 3681, 3727, 3778, 3819, 3869, 3966, 4061, 4175, 4299, 4420 },
-	{ 2815, 3697, 3749, 3790, 3824, 3875, 3976, 4074, 4189, 4314, 4433 },
-	{ 2931, 3693, 3747, 3784, 3817, 3866, 3960, 4064, 4179, 4303, 4419 },
-	{ 3388, 3684, 3749, 3781, 3813, 3866, 3960, 4070, 4186, 4309, 4431 },
-	{ 3487, 3674, 3736, 3776, 3800, 3850, 3932, 4045, 4162, 4284, 4423 },
-};
-
-static int x676b_wr55(struct x676b_fc *fc, u8 reg, u8 val)
-{
-	u8 b[2] = { reg, val };
-	struct i2c_msg m = { .addr = 0x55, .flags = 0, .len = 2, .buf = b };
-
-	if (!fc->adap)
-		return -ENODEV;
-	return i2c_transfer(fc->adap, &m, 1) == 1 ? 0 : -EIO;
-}
-
-/* HL7138 ADC VBAT: 0x46, raw * 1250 uV. */
-static int x676b_read_vbat_uv(struct x676b_fc *fc, int *uv)
-{
-	u8 d[2];
-	struct i2c_msg m2[2] = {
-		{ .addr = 0x55, .flags = 0, .len = 1, .buf = &(u8){0x46} },
-		{ .addr = 0x55, .flags = I2C_M_RD, .len = 2, .buf = d },
-	};
-
-	if (!fc->adap)
-		return -ENODEV;
-	x676b_wr55(fc, 0x41, 0x00);
-	x676b_wr55(fc, 0x40, 0x01);
-	msleep(42);
-	if (i2c_transfer(fc->adap, m2, 2) != 2)
-		return -EIO;
-	*uv = (((d[0] << 4) | (d[1] & 0x0f)) * 1250);
-	return 0;
-}
-
 static int x676b_read_vbus_uv(struct x676b_fc *fc, int *uv)
 {
-	u8 d[2];
-	struct i2c_msg m2[2] = {
-		{ .addr = 0x55, .flags = 0, .len = 1, .buf = &(u8){0x42} },
-		{ .addr = 0x55, .flags = I2C_M_RD, .len = 2, .buf = d },
-	};
-
-	if (!fc->adap)
-		return -ENODEV;
-	x676b_wr55(fc, 0x41, 0x00);
-	x676b_wr55(fc, 0x40, 0x01);
-	msleep(42);
-	if (i2c_transfer(fc->adap, m2, 2) != 2)
-		return -EIO;
-	*uv = (((d[0] << 4) | (d[1] & 0x0f)) * 4000);
-	return *uv > 0 ? 0 : -EIO;
+	return hl7138_read_vbus_uv(uv);
 }
 
 static int x676b_read_nag_uv(int *uv)
@@ -727,7 +645,7 @@ static int x676b_read_nag_uv(int *uv)
 
 static int x676b_read_hl_vbat_uv(struct x676b_fc *fc, int *uv)
 {
-	int ret = x676b_read_vbat_uv(fc, uv);
+	int ret = hl7138_read_vbat_uv(uv);
 
 	if (ret)
 		return ret;
@@ -1902,26 +1820,6 @@ static const struct power_supply_desc x676b_batt_desc = {
 	.get_property = x676b_batt_get,
 };
 
-static int x676b_capacity_from_vbat(int mv, int tc)
-{
-	int k = 0, i;
-
-	for (i = 1; i < 5; i++)
-		if (abs(ocv_t[i] - tc) < abs(ocv_t[k] - tc))
-			k = i;
-
-	if (mv >= ocv_v[k][10])
-		return 100;
-	if (mv <= ocv_v[k][0])
-		return 0;
-	for (i = 0; i < 10; i++) {
-		if (ocv_v[k][i] <= mv && mv <= ocv_v[k][i+1])
-			return i * 10 + (mv - ocv_v[k][i]) * 10 /
-				(ocv_v[k][i+1] - ocv_v[k][i]);
-	}
-	return 0;
-}
-
 static int x676b_qc_regs(struct x676b_fc *fc, unsigned int mv)
 {
 	u8 dpdm;
@@ -1995,9 +1893,6 @@ static int x676b_capacity_show(struct seq_file *s, void *unused)
 		vbat = uv / 1000;
 	x676b_update(fc);
 	pct = x676b_capacity_now(fc);
-	if (pct < 0)
-		pct = x676b_capacity_from_vbat(vbat,
-					       fc->batt_valid ? fc->batt_temp_c : 25);
 	seq_printf(s, "capacity=%d%% vbat=%dmV batt=%dC\n",
 		   pct, vbat, fc->batt_temp_c);
 	return 0;
@@ -2059,82 +1954,6 @@ static const struct file_operations x676b_qc_regs_fops = {
 	.open = x676b_qc_regs_open,
 	.read = seq_read,
 	.write = x676b_qc_regs_write,
-	.llseek = seq_lseek,
-	.release = single_release,
-};
-
-/*
- * Raw RT9471 register poke for bring-up (hex "reg value").  Debugfs only,
- * 0600: it bypasses every protection and must not be used by userspace
- * charging logic.
- */
-static int x676b_qc_raw_show(struct seq_file *s, void *unused)
-{
-	seq_puts(s, "write \"reg value\" in hex, e.g. \"4e 60\"\n");
-	return 0;
-}
-
-static ssize_t x676b_qc_raw_write(struct file *file, const char __user *buf,
-				  size_t len, loff_t *ppos)
-{
-	struct seq_file *s = file->private_data;
-	struct x676b_fc *fc = s->private;
-	char kbuf[24];
-	unsigned int v[5];
-	u8 msg[5];
-	struct i2c_msg m;
-	int n, i, ret;
-
-	if (len >= sizeof(kbuf))
-		return -EINVAL;
-	if (copy_from_user(kbuf, buf, len))
-		return -EFAULT;
-	kbuf[len] = '\0';
-	n = sscanf(kbuf, "%x %x %x %x %x", &v[0], &v[1], &v[2], &v[3], &v[4]);
-	if (n < 2)
-		return -EINVAL;
-	for (i = 0; i < n; i++) {
-		if (v[i] > 0xff)
-			return -EINVAL;
-		msg[i] = v[i];
-	}
-	if (!fc->adap)
-		return -ENODEV;
-
-	mutex_lock(&fc->proto_lock);
-	if (fc->proto == X676B_IO_PE) {
-		ret = -EBUSY;
-		goto out;
-	}
-	if (v[0] == X676B_PE_RT9471_REG_PUMP_EXP) {
-		/* PE2.0 control is owned by the PE backend. */
-		ret = -EPERM;
-		goto out;
-	}
-	m.addr = 0x53;
-	m.flags = 0;
-	m.len = n;
-	m.buf = msg;
-	ret = i2c_transfer(fc->adap, &m, 1) == 1 ? 0 : -EIO;
-	if (!ret && (v[0] == 0x0e || v[0] == 0x4e || v[0] == 0x4f))
-		fc->proto = X676B_IO_QC;
-out:
-	mutex_unlock(&fc->proto_lock);
-	if (ret >= 0)
-		x676b_mark_manual(fc);
-	return ret < 0 ? ret : len;
-}
-
-static int x676b_qc_raw_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, x676b_qc_raw_show, inode->i_private);
-}
-
-static const struct file_operations x676b_qc_raw_fops = {
-	.owner = THIS_MODULE,
-	.open = x676b_qc_raw_open,
-	.read = seq_read,
-	.write = x676b_qc_raw_write,
 	.llseek = seq_lseek,
 	.release = single_release,
 };
@@ -2580,74 +2399,7 @@ static const struct file_operations x676b_power_cut_fops = {
 
 
 
-static int x676b_dv2_set(int gpio, int val)
-{
-	char name[24];
-	int ret;
 
-	if (gpio != 155 && gpio != 156)
-		return -EINVAL;
-	snprintf(name, sizeof(name), "x676b-dv2-%d", gpio);
-	ret = gpio_request(gpio, name);
-	if (ret == -EPROBE_DEFER)
-		ret = gpio_request(512 + gpio, name);
-	if (ret)
-		return ret;
-	ret = gpio_direction_output(gpio_is_valid(512 + gpio) ? 512 + gpio : gpio,
-				    val ? 1 : 0);
-	gpio_free(gpio_is_valid(512 + gpio) ? 512 + gpio : gpio);
-	return ret;
-}
-
-static int x676b_dv2_show(struct seq_file *s, void *unused)
-{
-	struct x676b_fc *fc = s->private;
-
-	x676b_update(fc);
-	seq_printf(s, "usage: echo \"155 1\" > dv2 (gpio 155/156, value 0/1)\n");
-	seq_printf(s, "batt=%d pcb=%d tdie=%d fault=%d gate=%d\n",
-		   fc->batt_temp_c, fc->pcb_temp_c, fc->tdie_temp_c,
-		   fc->fault, fc->allow);
-	return 0;
-}
-
-static ssize_t x676b_dv2_write(struct file *file, const char __user *buf,
-			       size_t len, loff_t *ppos)
-{
-	struct seq_file *s = file->private_data;
-	struct x676b_fc *fc = s->private;
-	char kbuf[16];
-	int gpio, val, ret;
-
-	if (len >= sizeof(kbuf))
-		return -EINVAL;
-	if (copy_from_user(kbuf, buf, len))
-		return -EFAULT;
-	kbuf[len] = '\0';
-	if (sscanf(kbuf, "%d %d", &gpio, &val) != 2)
-		return -EINVAL;
-	ret = x676b_dv2_set(gpio, val);
-	if (ret) {
-		pr_err("x676b_fc: dv2 gpio %d val %d failed: %d\n", gpio, val, ret);
-		return ret;
-	}
-	x676b_mark_manual(fc);
-	return len;
-}
-
-static int x676b_dv2_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, x676b_dv2_show, inode->i_private);
-}
-
-static const struct file_operations x676b_dv2_fops = {
-	.owner = THIS_MODULE,
-	.open = x676b_dv2_open,
-	.read = seq_read,
-	.write = x676b_dv2_write,
-	.llseek = seq_lseek,
-	.release = single_release,
-};
 
 static int x676b_qc_show(struct seq_file *s, void *unused)
 {
@@ -2773,19 +2525,15 @@ static int x676b_fc_probe(struct platform_device *pdev)
 				    &x676b_safety_fops);
 		debugfs_create_file("batt_temp_sim", 0600, fc->debugfs, fc,
 				    &x676b_batt_temp_sim_fops);
-		fc->qc_dbg = debugfs_create_file("qc", 0644, fc->debugfs, fc,
+		fc->qc_dbg = debugfs_create_file("qc", 0600, fc->debugfs, fc,
 						 &x676b_qc_fops);
-		debugfs_create_file("qc_raw", 0600, fc->debugfs, fc,
-				    &x676b_qc_raw_fops);
-		debugfs_create_file("pe_voltage", 0644, fc->debugfs, fc,
+		debugfs_create_file("pe_voltage", 0600, fc->debugfs, fc,
 				    &x676b_pe_fops);
 		debugfs_create_file("qc_dp", 0600, fc->debugfs, fc,
 				    &x676b_qc_dp_fops);
 		debugfs_create_file("power_cut", 0600, fc->debugfs, fc,
 				    &x676b_power_cut_fops);
-		debugfs_create_file("dv2", 0644, fc->debugfs, fc,
-				    &x676b_dv2_fops);
-		debugfs_create_file("qc_regs", 0644, fc->debugfs, fc,
+		debugfs_create_file("qc_regs", 0600, fc->debugfs, fc,
 				    &x676b_qc_regs_fops);
 		debugfs_create_file("capacity", 0444, fc->debugfs, fc,
 				    &x676b_capacity_fops);
