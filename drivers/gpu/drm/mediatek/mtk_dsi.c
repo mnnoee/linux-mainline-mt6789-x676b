@@ -38,7 +38,7 @@
  * meaning as the "mediatek,data-rate-mbps" device tree property, but usable
  * without rebuilding the DTB.
  */
-static bool cmd_vendor_trigger = true;
+static bool cmd_vendor_trigger;
 module_param(cmd_vendor_trigger, bool, 0644);
 MODULE_PARM_DESC(cmd_vendor_trigger, "Use the vendor engine-reset-per-frame trigger sequence (default for direct-link)");
 
@@ -46,7 +46,7 @@ static bool cmd_vendor_trigger_norst;
 module_param(cmd_vendor_trigger_norst, bool, 0644);
 MODULE_PARM_DESC(cmd_vendor_trigger_norst, "Vendor trigger sequence WITHOUT engine reset");
 
-static bool hw_te_mode;
+static bool hw_te_mode = true;
 module_param(hw_te_mode, bool, 0644);
 MODULE_PARM_DESC(hw_te_mode, "Use stock Android hardware DSI_TE (GPIO83 func1, CON_CTRL=0x09000000, DSI_FRAME_TRIG=0, DSI TE_RDY IRQ)");
 
@@ -116,6 +116,7 @@ MODULE_PARM_DESC(dsi_data_rate_mbps, "Override the DSI link rate in Mbit/s per l
 #define DSI_PSCTRL		0x1c
 #define DSI_PS_WC			GENMASK(13, 0)
 #define DSI_PS_SEL			GENMASK(17, 16)
+#define DSI_PS_CUSTOM_HEADER		GENMASK(31, 24)
 #define PACKED_PS_16BIT_RGB565		0
 #define PACKED_PS_18BIT_RGB666		1
 #define LOOSELY_PS_24BIT_RGB666		2
@@ -158,6 +159,8 @@ MODULE_PARM_DESC(dsi_data_rate_mbps, "Override the DSI link rate in Mbit/s per l
 
 #define DSI_RACK		0x84
 #define RACK				BIT(0)
+
+#define DSI_MEM_CONTI		0x90
 
 #define DSI_PHY_LCCON		0x104
 #define LC_HS_TX_EN			BIT(0)
@@ -208,6 +211,9 @@ MODULE_PARM_DESC(dsi_data_rate_mbps, "Override the DSI link rate in Mbit/s per l
 #define HSTX				BIT(3)
 #define DATA_ID				GENMASK(15, 8)
 #define DATA_0				GENMASK(23, 16)
+#define DSI_CMDQ_MEM_START		(FIELD_PREP(DATA_0, MIPI_DCS_WRITE_MEMORY_START) | \
+					 FIELD_PREP(DATA_ID, MIPI_DSI_DCS_LONG_WRITE) | \
+					 HSTX | BIT(0))
 #define DATA_1				GENMASK(31, 24)
 
 #define NS_TO_CYCLE(n, c)    ((n) / (c) + (((n) % (c)) ? 1 : 0))
@@ -350,6 +356,59 @@ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
 	writel(timcon1, dsi->regs + DSI_PHY_TIMECON1);
 	writel(timcon2, dsi->regs + DSI_PHY_TIMECON2);
 	writel(timcon3, dsi->regs + DSI_PHY_TIMECON3);
+}
+
+static void mtk_dsi_phy_timconfig_mt6789(struct mtk_dsi *dsi)
+{
+	unsigned long actual_rate = clk_get_rate(dsi->hs_clk);
+	u32 rate_mhz = DIV_ROUND_UP(actual_rate ? actual_rate : dsi->data_rate,
+				    HZ_PER_MHZ);
+	struct mtk_phy_timing *t = &dsi->phy_timing;
+	u32 timcon0, timcon1, timcon2, timcon3;
+
+	/* 1 byte clock = 8000 / rate_mhz ns; 1 UI = 1000 / rate_mhz ns */
+	t->lpx = max_t(u32, 2, DIV_ROUND_UP(80 * rate_mhz, 8000));
+	t->da_hs_prepare = DIV_ROUND_UP(65 * rate_mhz + 5 * 1000, 8000);
+	t->da_hs_zero = DIV_ROUND_UP(205 * rate_mhz + 10 * 1000, 8000) -
+			t->da_hs_prepare;
+	t->da_hs_trail = max_t(u32, t->da_hs_prepare + 1,
+			       DIV_ROUND_UP(75 * rate_mhz + 4 * 1000, 8000));
+
+	t->ta_go = 4 * t->lpx;
+	t->ta_sure = (3 * t->lpx) / 2;
+	t->ta_get = 5 * t->lpx;
+	t->da_hs_exit = DIV_ROUND_UP(130 * rate_mhz, 8000);
+
+	t->clk_hs_prepare = DIV_ROUND_UP(60 * rate_mhz, 8000);
+	t->clk_hs_zero = DIV_ROUND_UP(350 * rate_mhz, 8000) - t->clk_hs_prepare;
+	t->clk_hs_trail = DIV_ROUND_UP(75 * rate_mhz, 8000);
+	t->clk_hs_post = DIV_ROUND_UP(85 * rate_mhz + 52 * 1000, 8000);
+	t->clk_hs_exit = max_t(u32, 2 * t->clk_hs_prepare, t->da_hs_exit);
+
+	timcon0 = FIELD_PREP(LPX, t->lpx) |
+		  FIELD_PREP(HS_PREP, t->da_hs_prepare) |
+		  FIELD_PREP(HS_ZERO, t->da_hs_zero) |
+		  FIELD_PREP(HS_TRAIL, t->da_hs_trail);
+	timcon1 = FIELD_PREP(TA_GO, t->ta_go) |
+		  FIELD_PREP(TA_SURE, t->ta_sure) |
+		  FIELD_PREP(TA_GET, t->ta_get) |
+		  FIELD_PREP(DA_HS_EXIT, t->da_hs_exit);
+	timcon2 = FIELD_PREP(CONT_DET, 3) |
+		  FIELD_PREP(DA_HS_SYNC, 1) |
+		  FIELD_PREP(CLK_ZERO, t->clk_hs_zero) |
+		  FIELD_PREP(CLK_TRAIL, t->clk_hs_trail);
+	timcon3 = FIELD_PREP(CLK_HS_PREP, t->clk_hs_prepare) |
+		  FIELD_PREP(CLK_HS_POST, t->clk_hs_post) |
+		  FIELD_PREP(CLK_HS_EXIT, t->clk_hs_exit);
+
+	writel(timcon0, dsi->regs + DSI_PHY_TIMECON0);
+	writel(timcon1, dsi->regs + DSI_PHY_TIMECON1);
+	writel(timcon2, dsi->regs + DSI_PHY_TIMECON2);
+	writel(timcon3, dsi->regs + DSI_PHY_TIMECON3);
+
+	dev_info(dsi->host.dev,
+		 "DSI PHY timing @ %u Mbit/s: TC0=0x%08x TC1=0x%08x TC2=0x%08x TC3=0x%08x\n",
+		 rate_mhz, timcon0, timcon1, timcon2, timcon3);
 }
 
 static void mtk_dsi_lane_ready(struct mtk_dsi *dsi);
@@ -858,7 +917,8 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		goto err_disable_engine_clk;
 	}
 
-	if (dsi->driver_data->poll_cmd_done) {
+	if (dsi->driver_data->poll_cmd_done &&
+	    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO)) {
 		writel(0, dsi->regs + DSI_FRAME_TRIG);
 		writel(0, dsi->regs + 0x030);
 		mtk_dsi_mask(dsi, 0x190, BYPASS_SHADOW, BYPASS_SHADOW);
@@ -872,19 +932,21 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		writel(FORCE_COMMIT | BYPASS_SHADOW,
 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
 
-	if (dsi->driver_data->poll_cmd_done) {
-		writel(0x0c140a0c, dsi->regs + DSI_PHY_TIMECON0);
-		writel(0x1337102c, dsi->regs + DSI_PHY_TIMECON1);
-		writel(0x0b290103, dsi->regs + DSI_PHY_TIMECON2);
-		writel(0x00121409, dsi->regs + DSI_PHY_TIMECON3);
-		writel(0x0001003c, dsi->regs + DSI_TXRX_CTRL);
-		writel(0x0000003c, dsi->regs + 0x090);
-		writel(0x00000960, dsi->regs + DSI_VACT_NL);
-		writel(0x2c030ca8, dsi->regs + DSI_PSCTRL);
-		writel(0x09600438, dsi->regs + DSI_SIZE_CON);
-		writel(0x00008000, dsi->regs + DSI_CMDQ_SIZE);
+	if (dsi->driver_data->poll_cmd_done &&
+	    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+		mtk_dsi_phy_timconfig_mt6789(dsi);
+		mtk_dsi_rxtx_control(dsi);
+		writel(MIPI_DCS_WRITE_MEMORY_CONTINUE, dsi->regs + DSI_MEM_CONTI);
+		mtk_dsi_ps_control(dsi, true);
+		mtk_dsi_mask(dsi, DSI_PSCTRL, DSI_PS_CUSTOM_HEADER,
+			     FIELD_PREP(DSI_PS_CUSTOM_HEADER,
+					MIPI_DCS_WRITE_MEMORY_START));
+		writel(FIELD_PREP(DSI_HEIGHT, dsi->vm.vactive) |
+		       FIELD_PREP(DSI_WIDTH, dsi->vm.hactive),
+		       dsi->regs + DSI_SIZE_CON);
+		writel(CMDQ_SIZE_SEL, dsi->regs + DSI_CMDQ_SIZE);
 		writel(0, dsi->regs + DSI_INTSTA);
-		writel(0x5004, dsi->regs + DSI_INTEN);
+		writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
 		writel(0x09000004, dsi->regs + DSI_CON_CTRL);
 		writel(0x09000000, dsi->regs + DSI_CON_CTRL);
 		dsi->lanes_ready = true;
@@ -1119,6 +1181,14 @@ void mtk_dsi_ddp_stop(struct device *dev)
 	mtk_dsi_poweroff(dsi);
 }
 
+bool mtk_dsi_is_cmd_mode(struct device *dev);
+bool mtk_dsi_is_cmd_mode(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+
+	return !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO);
+}
+
 bool mtk_dsi_ddp_is_busy(struct device *dev)
 {
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);
@@ -1148,16 +1218,17 @@ void mtk_dsi_ddp_trigger(struct device *dev)
 			mtk_dsi_set_gpio83_mode(1); /* DSI_TE */
 			writel(0, dsi->regs + DSI_FRAME_TRIG);
 			writel(0x09000000, dsi->regs + DSI_CON_CTRL);
-			writel(0x0001023c, dsi->regs + DSI_TXRX_CTRL);
+			mtk_dsi_rxtx_control(dsi);
+			mtk_dsi_mask(dsi, DSI_TXRX_CTRL, EXT_TE_EN, EXT_TE_EN);
 			writel(TE_RDY_INT_FLAG, dsi->regs + DSI_INTEN);
 			WRITE_ONCE(hw_te_active, true);
 			mtk_crtc_set_te_gpio_irq(false);
-			dev_info(dev, "hw_te_mode ON: GPIO83=func1 CON=0x09000000 TXRX=0x1023c TRIG=0 INTEN=0x%lx\n",
-				 TE_RDY_INT_FLAG);
+			dev_info(dev, "hw_te_mode ON: GPIO83=func1 CON=0x09000000 TXRX=0x%x TRIG=0 INTEN=0x%lx\n",
+				 readl(dsi->regs + DSI_TXRX_CTRL), TE_RDY_INT_FLAG);
 		}
 		if (readl(dsi->regs + DSI_INTSTA) & DSI_BUSY)
 			return;
-		writel(0x2c3909, dsi->regs + dsi->driver_data->reg_cmdq_off);
+		writel(DSI_CMDQ_MEM_START, dsi->regs + dsi->driver_data->reg_cmdq_off);
 		writel(1, dsi->regs + DSI_CMDQ_SIZE);
 		writel(0x8001, dsi->regs + DSI_CMDQ_SIZE);
 		writel(0, dsi->regs + DSI_START);
