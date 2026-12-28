@@ -4,6 +4,9 @@
 
 Mainline kernel port for the **Infinix Note 12 Pro (X676B)** based on upstream **Linux `v7.4`** (`87b69755c`).
 
+> [!IMPORTANT]
+> This repository contains kernel sources and the X676B device tree. It does not include a bootable Linux image for the phone. Prepare the bootloader, root filesystem and modem services separately.
+
 ## Device
 - **Model:** Infinix Note 12 Pro (`X676B`)
 - **SoC:** MediaTek MT6789 (Helio G99), 2× Cortex-A76 @ 2.2 GHz + 6× Cortex-A55 @ 2.0 GHz
@@ -22,8 +25,16 @@ Mainline kernel port for the **Infinix Note 12 Pro (X676B)** based on upstream *
 - **Kernel / DTB:** `arch/arm64/boot/Image`, `arch/arm64/boot/dts/mediatek/mt6789-infinix-x676b-linux.dtb`
 - **Bootloader:** [U-Boot](https://github.com/mnnoee/u-boot-mtk-g99)
 - **Out-of-tree connectivity:** [mt6789-connectivity](https://github.com/mnnoee/mt6789-connectivity) (MediaTek MT6631 vendor modules: `wlan_gen4m` / `wmt_drv`)
-- **Native modem / VoLTE stack:** [x676b-modem-stack](https://github.com/mnnoee/x676b-modem-stack) (Android-free LTE data, SMS, CS voice, VoLTE HD Voice)
-- **VoLTE IPsec config fragments:** `arch/arm64/configs/x676b_volte.config` (`=y`) and `x676b_volte_m.config` (`=m`)
+
+## Modem and telephony
+
+Telephony has been tested on the X676B on MTS. Other MediaTek Helio G99 (MT6789) devices and carriers remain untested.
+
+1. **Kernel.** Enable CCCI and CCMNI for modem access. VoLTE also requires IPv6, network namespaces and IPsec/XFRM. Choose one IPsec configuration fragment for your build — [built-in support](arch/arm64/configs/x676b_volte.config) or [modules](arch/arm64/configs/x676b_volte_m.config).
+2. **Modem.** Install [md1d_mt6789](https://github.com/mnnoee/md1d_mt6789). The `md1d` daemon starts MD1 with its original firmware, handles file requests and provides an AT command channel. Wait for `md1d status` to report `state_name=READY`.
+3. **Telephony.** Install [x676b-modem-stack](https://github.com/mnnoee/x676b-modem-stack). Use `x676b-modem` for calls, SMS, USSD and LTE connectivity checks. The `x676b-imsd` service handles incoming VoLTE calls and refreshes IMS registration before it expires (`re-REGISTER`).
+
+VoLTE requires a provisioned SIM, a UCM2 audio profile and AMR-WB libraries. After setup, run `x676b-modem status` and check that `ims.state` reads `REGISTERED`.
 
 ## Working
 - **Platform:** U-Boot boot, 8 GiB RAM, UFS (`sda/sdb/sdc`), rootfs on UFS `linux` (`/dev/sdc65`) and microSD (`mmcblk0p1`; `tranfs` reserved for recovery-linux), USB gadget (RNDIS + ACM), SSH, RTC, watchdog, ramoops/pstore, `cpufreq` (`performance`/`powersave`/`schedutil`, 2.0/2.2 GHz), `cpuidle` (`WFI`, `cpuoff_l`, `clusteroff_l`) with `systimer@10017000` (`mtk-clkevt`), clean reboot (~46–51 s to U-Boot)
@@ -46,7 +57,8 @@ Mainline kernel port for the **Infinix Note 12 Pro (X676B)** based on upstream *
 - **Power / Battery:** Unified `x676b-battery`, `rt9471`, `hl7138`, `x676b_fgadc`, `x676b_battery_algo`, NTC `BAT_TEMP`
 - **SCP / Sensors:** `mtk_scp_tinysys` + `x676b-scp-accel` (`mxc4005` accel, `mmc5603` magn, `stk33562` ALS/PS)
 - **Wi-Fi:** `wlan_gen4m` + `wmt_drv` + `mtk_btif_drv` + `vendor_syms` (2.4/5 GHz scan and connection verified)
-- **Modem (MD1), SMS, CS Voice & Native VoLTE HD Voice:** `md1:4 READY` (`GENPD_FLAG_NO_STAY_ON` fix), LTE data (`ccmni0` via `md1d at`, `ping 1.1.1.1` 3/3), SMS send (`AT+CMGS`, ASCII + Cyrillic UCS-2 PDU) & receive (`+CMT:` concat UCS-2), USSD (`AT+CUSD`), CS voice calls (full-duplex `8000 Hz, 2 ch`), and **100% native VoLTE / IMS HD Voice** (`REGISTER`→`401`→ISIM AKA→`ip xfrm`→`200 OK`→`INVITE`/`200 OK`/`ACK`/`BYE` + `RTP/AMR-WB/16000`, `23.85 kbps`, `HD` icon on peer phone). See [x676b-modem-stack](https://github.com/mnnoee/x676b-modem-stack).
+- **MD1 and LTE.** The modem reaches `READY`. Mobile data over `ccmni0`, sending and receiving SMS including Cyrillic text, and USSD requests have been tested.
+- **Voice calls.** Two-way audio works on circuit-switched calls (8 kHz, two channels) and on incoming and outgoing VoLTE HD Voice calls using the earpiece and microphone (AMR-WB, 16 kHz, 23.85 kbps).
 - **NFC (`nxp-nci-i2c`):** NXP PN557 (NCI 2.0, FW `12.41.16`), bank card (ISO14443-4) and **NTAG216 Type 2 Tag** (`CC=e1106d00`, 872 B, UTF-8 `NDEF` read) verified end-to-end
 - **Userspace:** Docker (`29.10.2`)
 
@@ -62,7 +74,7 @@ Mainline kernel port for the **Infinix Note 12 Pro (X676B)** based on upstream *
 - **VDEC bit-exactness:** full MD5 comparison against software `ffmpeg`
 - **Charging cycles:** active `Charging`, QC2.0 9 V, and PE2.0 auto-selection with cable replug
 - **NFC write:** T2T `WRITE 0xA2` on NTAG216
-- **VoLTE extras:** persistent daemon for incoming VoLTE calls (`re-REGISTER`), speakerphone AEC
+- **VoLTE:** speakerphone with acoustic echo cancellation (AEC)
 - **Bluetooth / FM / GNSS:** live runtime tests on `7.4`
 - **USB host / OTG:** external peripherals
 - **SCP long-term stability:** stress test

@@ -4,6 +4,9 @@
 
 Порт mainline-ядра для **Infinix Note 12 Pro (X676B)** поверх чистого **Linux `v7.4`** (`87b69755c`).
 
+> [!IMPORTANT]
+> Репозиторий содержит исходники ядра и описание оборудования X676B. Готового образа Linux для телефона здесь нет. Загрузчик, корневую файловую систему и службы модема нужно подготовить отдельно.
+
 ## Устройство
 - **Модель:** Infinix Note 12 Pro (`X676B`)
 - **SoC:** MediaTek MT6789 (Helio G99), 2× Cortex-A76 @ 2.2 ГГц + 6× Cortex-A55 @ 2.0 ГГц
@@ -22,8 +25,16 @@
 - **Ядро / DTB:** `arch/arm64/boot/Image`, `arch/arm64/boot/dts/mediatek/mt6789-infinix-x676b-linux.dtb`
 - **Загрузчик:** [U-Boot](https://github.com/mnnoee/u-boot-mtk-g99)
 - **Внешние модули связи:** [mt6789-connectivity](https://github.com/mnnoee/mt6789-connectivity) (вендорские модули MediaTek MT6631: `wlan_gen4m` / `wmt_drv`)
-- **Нативный стек модема / VoLTE:** [x676b-modem-stack](https://github.com/mnnoee/x676b-modem-stack) (без Android: LTE-данные, SMS, CS-звонки, VoLTE HD Voice)
-- **Фрагменты конфига для VoLTE IPsec:** `arch/arm64/configs/x676b_volte.config` (`=y`) и `x676b_volte_m.config` (`=m`)
+
+## Модем и телефония
+
+Телефония проверена на X676B в сети МТС. На других моделях с MediaTek Helio G99 (MT6789) и в сетях других операторов её пока не проверяли.
+
+1. **Ядро.** Для связи с модемом нужны CCCI и CCMNI. Для VoLTE включите IPv6, сетевые пространства имён и IPsec/XFRM. При сборке выберите один из двух фрагментов конфигурации — [встроенная поддержка](arch/arm64/configs/x676b_volte.config) или [модули](arch/arm64/configs/x676b_volte_m.config).
+2. **Модем.** Установите [md1d_mt6789](https://github.com/mnnoee/md1d_mt6789/blob/main/README.ru.md). Демон `md1d` запускает MD1 со штатной прошивкой, обслуживает файловые запросы и предоставляет канал AT-команд. Дождитесь `state_name=READY` в выводе `md1d status`.
+3. **Телефония.** Установите [x676b-modem-stack](https://github.com/mnnoee/x676b-modem-stack/blob/main/README.ru.md). Команда `x676b-modem` управляет звонками, SMS и USSD и проверяет доступ в интернет через LTE. Фоновая служба `x676b-imsd` принимает входящие VoLTE и обновляет регистрацию IMS до истечения срока действия (`re-REGISTER`).
+
+Для VoLTE нужны поддержка услуги на SIM-карте, аудиопрофиль UCM2 и библиотеки AMR-WB. После настройки выполните `x676b-modem status` и проверьте, что поле `ims.state` содержит `REGISTERED`.
 
 ## Что работает
 - **Платформа:** загрузка через U-Boot, 8 ГиБ RAM, UFS (`sda/sdb/sdc`), rootfs на UFS `linux` (`/dev/sdc65`) и microSD (`mmcblk0p1`; `tranfs` под recovery-linux), USB-гаджет (RNDIS + ACM), SSH, RTC, watchdog, ramoops/pstore, `cpufreq` (`performance`/`powersave`/`schedutil`, 2.0/2.2 ГГц), `cpuidle` (`WFI`, `cpuoff_l`, `clusteroff_l`) с `systimer@10017000` (`mtk-clkevt`), чистый ребут (~46–51 с до U-Boot)
@@ -46,7 +57,8 @@
 - **Питание / Батарея:** единый `x676b-battery`, `rt9471`, `hl7138`, `x676b_fgadc`, `x676b_battery_algo`, NTC `BAT_TEMP`
 - **SCP / Сенсоры:** `mtk_scp_tinysys` + `x676b-scp-accel` (`mxc4005`, `mmc5603`, `stk33562` ALS/PS)
 - **Wi-Fi:** `wlan_gen4m` + `wmt_drv` + `mtk_btif_drv` + `vendor_syms` (скан 2.4/5 ГГц и подключение проверены)
-- **Модем (MD1), SMS, CS-звонки и нативный VoLTE HD Voice:** `md1:4 READY` (фикс `GENPD_FLAG_NO_STAY_ON`), LTE-данные (`ccmni0` через `md1d at`, `ping 1.1.1.1` 3/3), отправка SMS (`AT+CMGS`, ASCII + кириллица UCS-2 PDU) и приём (`+CMT:` concat UCS-2), USSD (`AT+CUSD`), CS-звонки (полный дуплекс `8000 Hz, 2 ch`), а также **100% нативный VoLTE / IMS HD Voice** (`REGISTER`→`401`→ISIM AKA→`ip xfrm`→`200 OK`→`INVITE`/`200 OK`/`ACK`/`BYE` + `RTP/AMR-WB/16000`, `23.85 kbps`, значок `HD` на втором смартфоне). См. [x676b-modem-stack](https://github.com/mnnoee/x676b-modem-stack).
+- **Модем MD1 и LTE.** Модем достигает `READY`. Проверены мобильный интернет через `ccmni0`, отправка и приём SMS, включая кириллицу, и запросы USSD.
+- **Звонки.** Проверены двусторонняя связь в сети CS (8 кГц, два канала) и входящие и исходящие VoLTE с HD Voice через разговорный динамик и микрофон (AMR-WB, 16 кГц, 23,85 кбит/с).
 - **NFC (`nxp-nci-i2c`):** NXP PN557 (NCI 2.0, FW `12.41.16`), банковская карта (ISO14443-4) и **NTAG216 Type 2 Tag** (`CC=e1106d00`, 872 B, чтение UTF-8 `NDEF`) проверены end-to-end
 - **Userspace:** Docker (`29.10.2`)
 
@@ -62,7 +74,7 @@
 - **VDEC bit-exact:** полная сверка MD5 с софтовым `ffmpeg`
 - **Циклы зарядки:** активный `Charging`, автовыбор QC2.0 9 В / PE2.0 с переподключением кабеля
 - **Запись NFC:** T2T `WRITE 0xA2` на NTAG216
-- **Доработки VoLTE:** постоянный демон для входящих VoLTE-звонков (`re-REGISTER`), громкая связь с AEC
+- **VoLTE:** громкая связь с акустическим эхоподавлением (AEC)
 - **Bluetooth / FM / GNSS:** живые тесты на `7.4`
 - **USB host / OTG:** внешняя периферия
 - **SCP:** длительный стресс-тест стабильности
